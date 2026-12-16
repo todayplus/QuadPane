@@ -196,6 +196,47 @@ namespace QuadPane
             finally { if (link != null) try { Marshal.ReleaseComObject(link); } catch { } }
         }
 
+        // 바로가기의 대상·인수·작업 폴더
+        public static bool ReadShortcut(string lnk, out string target, out string args, out string workDir)
+        {
+            target = args = workDir = null;
+            if (!Native.IsWindows) return false;
+            object link = null;
+            try
+            {
+                link = new ShellLinkCoClass();
+                ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Load(lnk, 0);
+                IShellLinkW l = (IShellLinkW)link;
+                StringBuilder sb = new StringBuilder(1024);
+                l.GetPath(sb, sb.Capacity, IntPtr.Zero, 0); target = Environment.ExpandEnvironmentVariables(sb.ToString());
+                sb = new StringBuilder(4096);
+                l.GetArguments(sb, sb.Capacity); args = sb.ToString();
+                sb = new StringBuilder(1024);
+                l.GetWorkingDirectory(sb, sb.Capacity); workDir = Environment.ExpandEnvironmentVariables(sb.ToString());
+                return !string.IsNullOrEmpty(target);
+            }
+            catch { return false; }
+            finally { if (link != null) try { Marshal.ReleaseComObject(link); } catch { } }
+        }
+
+        // 확장자·폴더의 기본 아이콘 (파일이 없어도 됨)
+        public static Bitmap TypeIcon(string ext, bool isDir, bool large)
+        {
+            if (!Native.IsWindows) return null;
+            try
+            {
+                Native.SHFILEINFO fi = new Native.SHFILEINFO();
+                Native.SHGetFileInfo(isDir ? "folder" : "file" + ext, isDir ? Native.FILE_ATTRIBUTE_DIRECTORY : Native.FILE_ATTRIBUTE_NORMAL, ref fi, (uint)Marshal.SizeOf(fi),
+                    Native.SHGFI_ICON | Native.SHGFI_USEFILEATTRIBUTES | (large ? Native.SHGFI_LARGEICON : Native.SHGFI_SMALLICON));
+                if (fi.hIcon == IntPtr.Zero) return null;
+                Bitmap bmp;
+                using (Icon ic = Icon.FromHandle(fi.hIcon)) bmp = ic.ToBitmap();
+                Native.DestroyIcon(fi.hIcon);
+                return bmp;
+            }
+            catch { return null; }
+        }
+
         public static void Open(IWin32Window owner, string path)
         {
             try
@@ -326,6 +367,73 @@ namespace QuadPane
             return l.ToArray();
         }
 
+        public static void NotifyChanged(string[] dirs)
+        {
+            if (Changed != null) Changed(dirs);
+        }
+
+        public static void NotifyBefore(string[] paths)
+        {
+            if (BeforeChange != null) BeforeChange(paths);
+        }
+
+        // 각 파일을 정해진 경로로 복사 (폴더 맞추기용). 대상 폴더가 없으면 만듦, 덮어쓰기 확인은 미리 받음
+        public static void CopyPairs(Control owner, string[] from, string[] to, Action<bool> done)
+        {
+            if (from == null || from.Length == 0) return;
+            List<string> dirs = new List<string>();
+            foreach (string t in to) { string d = Path.GetDirectoryName(t); if (d != null) dirs.Add(d); }
+            if (BeforeChange != null) BeforeChange(to);
+            IntPtr hwnd = owner.FindForm() != null ? owner.FindForm().Handle : owner.Handle;
+            Thread t0 = new Thread(delegate ()
+            {
+                bool aborted = false; int r = -1;
+                try
+                {
+                    if (Native.IsWindows)
+                        r = RunMulti(hwnd, from, to, (ushort)(0x1 /*FOF_MULTIDESTFILES*/ | Native.FOF_ALLOWUNDO | Native.FOF_NOCONFIRMMKDIR | Native.FOF_NOCONFIRMATION), out aborted);
+                    else
+                    {
+                        for (int i = 0; i < from.Length; i++) { Directory.CreateDirectory(Path.GetDirectoryName(to[i])); File.Copy(from[i], to[i], true); }
+                        r = 0;
+                    }
+                }
+                catch (Exception ex) { Program.Log(ex); }
+                bool ok = r == 0 && !aborted;
+                Program.Post(delegate
+                {
+                    if (Changed != null) Changed(dirs.ToArray());
+                    if (done != null) done(ok);
+                });
+            });
+            t0.SetApartmentState(ApartmentState.STA);
+            t0.IsBackground = true;
+            t0.Start();
+        }
+
+        static int RunMulti(IntPtr hwnd, string[] from, string[] to, ushort flags, out bool aborted)
+        {
+            aborted = false;
+            IntPtr pFrom = Marshal.StringToHGlobalUni(string.Join("\0", from) + "\0");
+            IntPtr pTo = Marshal.StringToHGlobalUni(string.Join("\0", to) + "\0");
+            try
+            {
+                if (IntPtr.Size == 8)
+                {
+                    Native.SHFILEOPSTRUCT64 op = new Native.SHFILEOPSTRUCT64();
+                    op.hwnd = hwnd; op.wFunc = Native.FO_COPY; op.pFrom = pFrom; op.pTo = pTo; op.fFlags = flags;
+                    int r = Native.SHFileOperation64(ref op); aborted = op.fAnyOperationsAborted != 0; return r;
+                }
+                else
+                {
+                    Native.SHFILEOPSTRUCT32 op = new Native.SHFILEOPSTRUCT32();
+                    op.hwnd = hwnd; op.wFunc = Native.FO_COPY; op.pFrom = pFrom; op.pTo = pTo; op.fFlags = flags;
+                    int r = Native.SHFileOperation32(ref op); aborted = op.fAnyOperationsAborted != 0; return r;
+                }
+            }
+            finally { Marshal.FreeHGlobal(pFrom); Marshal.FreeHGlobal(pTo); }
+        }
+
         public static bool IsInside(string child, string parent)
         {
             string c = child.TrimEnd('\\') + "\\";
@@ -424,9 +532,24 @@ namespace QuadPane
             catch { return null; }
         }
 
+        public static bool ClipboardCanPaste()
+        {
+            try { return Clipboard.ContainsFileDropList() || Clipboard.ContainsImage() || Clipboard.ContainsData("PNG"); } catch { return false; }
+        }
+
         public static bool ClipboardHasFiles()
         {
             try { return Clipboard.ContainsFileDropList(); } catch { return false; }
+        }
+
+        // 윈도우 파일 이름에 쓸 수 없는 문자 (\ / : * ? " < > | 와 제어 문자)
+        public static readonly char[] BadNameChars = MakeBad();
+        static char[] MakeBad()
+        {
+            List<char> l = new List<char>(Path.GetInvalidFileNameChars());
+            foreach (char c in "\\/:*?\"<>|") if (!l.Contains(c)) l.Add(c);
+            for (int i = 0; i < 32; i++) if (!l.Contains((char)i)) l.Add((char)i);
+            return l.ToArray();
         }
 
         public static string UniqueName(string dir, string baseName, string ext)

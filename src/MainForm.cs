@@ -20,8 +20,11 @@ namespace QuadPane
         readonly string[] startArgs;
         readonly ToolStripButton[] layoutBtns = new ToolStripButton[6];
         readonly ToolStripMenuItem[] layoutItems = new ToolStripMenuItem[6];
-        ToolStripButton tbPreview, tbHidden;
+        ToolStripButton tbHidden, tbTree;
+        ToolStripSplitButton tbPreview;
         readonly Timer saveTimer;
+        SearchForm searchForm;
+        Workspace lastBefore;
 
         static readonly int[] PaneCounts = { 1, 2, 2, 3, 3, 4 };
         public static readonly string[] LayoutNames = { "1창", "2창 (좌우)", "2창 (위아래)", "3창 (왼쪽 1 + 오른쪽 2)", "3창 (위 2 + 아래 1)", "4창 (2×2)" };
@@ -132,7 +135,7 @@ namespace QuadPane
             copyTo.DropDownOpening += delegate { FillPaneTargets(copyTo, false); };
             moveTo.DropDownOpening += delegate { FillPaneTargets(moveTo, true); };
             ToolStripMenuItem paste = Item("붙여넣기", "Ctrl+V", delegate { WithView(delegate (FolderView v) { v.Paste(); }); });
-            edit.DropDownOpening += delegate { paste.Enabled = FileOps.ClipboardHasFiles(); };
+            edit.DropDownOpening += delegate { paste.Enabled = FileOps.ClipboardCanPaste(); };
             edit.DropDownItems.AddRange(new ToolStripItem[] {
                 Item("잘라내기", "Ctrl+X", delegate { WithView(delegate (FolderView v) { v.CopySel(true); }); }),
                 Item("복사", "Ctrl+C", delegate { WithView(delegate (FolderView v) { v.CopySel(false); }); }),
@@ -140,6 +143,7 @@ namespace QuadPane
                 Item("삭제 (휴지통)", "Del", delegate { WithView(delegate (FolderView v) { v.DeleteSel(false); }); }),
                 Item("완전히 삭제", "Shift+Del", delegate { WithView(delegate (FolderView v) { v.DeleteSel(true); }); }),
                 Item("이름 바꾸기", "F2", delegate { WithView(delegate (FolderView v) { v.BeginRename(); }); }),
+                Item("이름 일괄 바꾸기...", "Ctrl+M", delegate { WithView(delegate (FolderView v) { v.BatchRename(); }); }),
                 new ToolStripSeparator(),
                 Item("모두 선택", "Ctrl+A", delegate { WithView(delegate (FolderView v) { v.SelectAll(); }); }),
                 Item("선택 반전", null, delegate { WithView(delegate (FolderView v) { v.InvertSelection(); }); }),
@@ -160,17 +164,20 @@ namespace QuadPane
             }
             ToolStripMenuItem pv = Item("미리보기 창 (현재 탭)", "Alt+P", delegate { TogglePreviewActive(); });
             ToolStripMenuItem hid = Item("숨김 파일 표시", null, delegate { ToggleHidden(); });
+            ToolStripMenuItem tr = Item("폴더 트리 (현재 탭)", "Ctrl+Shift+E", delegate { ToggleTreeActive(); });
             ToolStripMenuItem[] modes = {
                 Item("자세히", null, delegate { WithView(delegate (FolderView v) { v.SetViewMode(0); }); }),
                 Item("큰 아이콘", null, delegate { WithView(delegate (FolderView v) { v.SetViewMode(1); }); }),
-                Item("목록", null, delegate { WithView(delegate (FolderView v) { v.SetViewMode(2); }); })
+                Item("목록", null, delegate { WithView(delegate (FolderView v) { v.SetViewMode(2); }); }),
+                Item("미리 보기 그림 (썸네일)", null, delegate { WithView(delegate (FolderView v) { v.SetViewMode(3); }); })
             };
             viewM.DropDownOpening += delegate
             {
                 FolderView v = ActiveView;
                 pv.Checked = v != null && v.PreviewOn;
+                tr.Checked = v != null && v.TreeOn;
                 hid.Checked = AppSettings.ShowHidden;
-                for (int i = 0; i < 3; i++) modes[i].Checked = v != null && v.ViewMode == i;
+                for (int i = 0; i < 4; i++) modes[i].Checked = v != null && v.ViewMode == i;
                 for (int i = 0; i < 6; i++) layoutItems[i].Checked = layout == i;
             };
             viewM.DropDownItems.AddRange(new ToolStripItem[] {
@@ -180,8 +187,9 @@ namespace QuadPane
                 pv,
                 Item("모든 탭 미리보기 켜기", null, delegate { SetAllPreview(true); }),
                 Item("모든 탭 미리보기 끄기", null, delegate { SetAllPreview(false); }),
+                tr,
                 new ToolStripSeparator(),
-                modes[0], modes[1], modes[2],
+                modes[0], modes[1], modes[2], modes[3],
                 new ToolStripSeparator(),
                 hid,
                 new ToolStripSeparator(),
@@ -196,8 +204,17 @@ namespace QuadPane
                 FillGoMenu(fav.DropDownItems, null);
             };
 
+            ToolStripMenuItem work = new ToolStripMenuItem("작업 공간(&W)");
+            work.DropDownItems.Add("-");
+            work.DropDownOpening += delegate { work.DropDownItems.Clear(); FillWorkspaceMenu(work.DropDownItems); };
+
             ToolStripMenuItem tool = new ToolStripMenuItem("도구(&T)");
             tool.DropDownItems.AddRange(new ToolStripItem[] {
+                Item("검색 (파일 이름·본문)...", "Ctrl+Shift+F", delegate { OpenSearch(); }),
+                Item("두 창 폴더 비교·맞추기...", "Shift+F2", delegate { OpenCompare(); }),
+                Item("이름 일괄 바꾸기...", "Ctrl+M", delegate { WithView(delegate (FolderView v) { v.BatchRename(); }); }),
+                new ToolStripSeparator(),
+                Item("연결 앱 설정...", null, delegate { ShowApps(); }),
                 Item("설정...", null, delegate { ShowSettings(); }),
                 Item("설정 폴더 열기", null, delegate { Shell.ShowInExplorer(AppSettings.DataDir, false); })
             });
@@ -210,7 +227,7 @@ namespace QuadPane
                 Item(Program.AppName + " 정보", null, delegate { ShowAbout(); })
             });
 
-            m.Items.AddRange(new ToolStripItem[] { file, edit, viewM, fav, tool, help });
+            m.Items.AddRange(new ToolStripItem[] { file, edit, viewM, fav, work, tool, help });
             return m;
         }
 
@@ -236,16 +253,15 @@ namespace QuadPane
             eq.ToolTipText = "창 크기 똑같이 나누기";
             t.Items.Add(eq);
             t.Items.Add(new ToolStripSeparator());
-            tbPreview = new ToolStripButton("미리보기", null, delegate { TogglePreviewActive(); });
+            tbPreview = new ToolStripSplitButton("미리보기");
             tbPreview.ToolTipText = "현재 탭의 미리보기 창 켜기/끄기 (Alt+P)";
+            tbPreview.ButtonClick += delegate { TogglePreviewActive(); };
+            tbPreview.DropDownItems.Add("모든 탭 미리보기 켜기", null, delegate { SetAllPreview(true); });
+            tbPreview.DropDownItems.Add("모든 탭 미리보기 끄기", null, delegate { SetAllPreview(false); });
             t.Items.Add(tbPreview);
-            ToolStripButton allOn = new ToolStripButton("모두 켜기", null, delegate { SetAllPreview(true); });
-            allOn.ToolTipText = "모든 탭의 미리보기 창 켜기";
-            ToolStripButton allOff = new ToolStripButton("모두 끄기", null, delegate { SetAllPreview(false); });
-            allOff.ToolTipText = "모든 탭의 미리보기 창 끄기";
-            t.Items.Add(allOn);
-            t.Items.Add(allOff);
-            t.Items.Add(new ToolStripSeparator());
+            tbTree = new ToolStripButton("트리", null, delegate { ToggleTreeActive(); });
+            tbTree.ToolTipText = "현재 탭의 폴더 트리 켜기/끄기 (Ctrl+Shift+E)";
+            t.Items.Add(tbTree);
             tbHidden = new ToolStripButton("숨김 파일", null, delegate { ToggleHidden(); });
             tbHidden.ToolTipText = "숨김 파일 표시";
             t.Items.Add(tbHidden);
@@ -256,6 +272,21 @@ namespace QuadPane
             ToolStripButton nf = new ToolStripButton("새 폴더", null, delegate { WithView(delegate (FolderView v) { v.NewFolder(); }); });
             nf.ToolTipText = "새 폴더 (Ctrl+Shift+N)";
             t.Items.Add(nf);
+            t.Items.Add(new ToolStripSeparator());
+            ToolStripDropDownButton ws = new ToolStripDropDownButton("작업 공간");
+            ws.ToolTipText = "창 배치와 탭 구성을 이름 붙여 저장하고 불러오기";
+            ws.DropDownItems.Add("-");
+            ws.DropDownOpening += delegate { ws.DropDownItems.Clear(); FillWorkspaceMenu(ws.DropDownItems); };
+            t.Items.Add(ws);
+            ToolStripButton sr = new ToolStripButton("검색", null, delegate { OpenSearch(); });
+            sr.ToolTipText = "파일 이름·본문 검색 (Ctrl+Shift+F)";
+            t.Items.Add(sr);
+            ToolStripButton cp = new ToolStripButton("폴더 비교", null, delegate { OpenCompare(); });
+            cp.ToolTipText = "두 창의 폴더 비교·맞추기 (Shift+F2)";
+            t.Items.Add(cp);
+            ToolStripButton rn = new ToolStripButton("이름 일괄 바꾸기", null, delegate { WithView(delegate (FolderView v) { v.BatchRename(); }); });
+            rn.ToolTipText = "고른 파일(또는 폴더 전체)의 이름을 규칙으로 바꾸기 (Ctrl+M)";
+            t.Items.Add(rn);
             return t;
         }
 
@@ -311,10 +342,12 @@ namespace QuadPane
             parent.Controls.Add(c);
         }
 
-        public void ApplyLayout(int l)
+        public void ApplyLayout(int l) { ApplyLayout(l, true); }
+
+        void ApplyLayout(int l, bool saveCurrent)
         {
             if (l < 0 || l > 5) l = 5;
-            SaveRatios();
+            if (saveCurrent) SaveRatios();
             SuspendLayout();
             host.SuspendLayout();
             foreach (PaneControl p in Panes) if (p.Parent != null) p.Parent.Controls.Remove(p);
@@ -440,7 +473,12 @@ namespace QuadPane
         public void UpdateToolStates()
         {
             FolderView v = ActiveView;
-            if (tbPreview != null) tbPreview.Checked = v != null && v.PreviewOn;
+            if (tbPreview != null)
+            {
+                tbPreview.Text = v != null && v.PreviewOn ? "미리보기 ✓" : "미리보기";
+                tbPreview.BackColor = v != null && v.PreviewOn ? Ui.AccentLight : Color.Transparent;
+            }
+            if (tbTree != null) tbTree.Checked = v != null && v.TreeOn;
             if (tbHidden != null) tbHidden.Checked = AppSettings.ShowHidden;
             for (int i = 0; i < 6; i++) if (layoutBtns[i] != null) layoutBtns[i].Checked = layout == i;
         }
@@ -540,6 +578,147 @@ namespace QuadPane
             UpdateToolStates();
         }
 
+        void ToggleTreeActive()
+        {
+            FolderView v = ActiveView;
+            if (v != null) v.ToggleTree();
+            UpdateToolStates();
+        }
+
+        public void ShowInActiveView(string pathOrFile)
+        {
+            FolderView v = ActiveView;
+            if (v == null) return;
+            v.Navigate(pathOrFile, true, null);
+            Activate();
+            v.FocusList();
+        }
+
+        public void ShowInNewTab(string pathOrFile)
+        {
+            OpenNewTab(Panes[activePane], pathOrFile, true);
+            Activate();
+        }
+
+        void OpenSearch()
+        {
+            FolderView v = ActiveView;
+            string start = v != null && v.Path != null && v.Path != FolderView.PC ? v.Path : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            if (searchForm == null || searchForm.IsDisposed)
+            {
+                searchForm = new SearchForm(this, start);
+                searchForm.Owner = this;
+                searchForm.Show();
+            }
+            else
+            {
+                searchForm.SetLocation(start);
+                if (searchForm.WindowState == FormWindowState.Minimized) searchForm.WindowState = FormWindowState.Normal;
+                searchForm.Activate();
+            }
+        }
+
+        void OpenCompare()
+        {
+            FolderView v = ActiveView;
+            if (v == null || v.Path == null || v.Path == FolderView.PC) { Ui.Info(this, "폴더를 연 창에서 실행하세요. 지금 창이 왼쪽, 다른 창이 오른쪽이 됩니다."); return; }
+            using (CompareForm f = new CompareForm(this, v.Path, OtherTargets(Panes[activePane]))) f.ShowDialog(this);
+        }
+
+        public void ShowApps()
+        {
+            using (AppsDialog d = new AppsDialog()) d.ShowDialog(this);
+            AppSettings.Save();
+        }
+
+        // ---------- 작업 공간 ----------
+        Workspace CaptureWorkspace(string name)
+        {
+            SaveRatios();
+            Workspace w = new Workspace();
+            w.Name = name;
+            w.Layout = layout;
+            w.ActivePane = activePane;
+            w.Ratios = new List<double>(AppSettings.GetRatios(layout, splits.Count));
+            for (int i = 0; i < 4; i++) w.Panes[i] = Panes[i].SaveState();
+            return w;
+        }
+
+        void FillWorkspaceMenu(ToolStripItemCollection items)
+        {
+            items.Add(Item("지금 배치를 작업 공간으로 저장...", "Ctrl+Shift+S", delegate { SaveWorkspace(); }));
+            ToolStripItem org = items.Add("작업 공간 정리...", null, delegate { ManageWorkspaces(); });
+            org.Enabled = AppSettings.Workspaces.Count > 0;
+            if (AppSettings.Workspaces.Count > 0)
+            {
+                items.Add(new ToolStripSeparator());
+                foreach (Workspace w0 in AppSettings.Workspaces)
+                {
+                    Workspace w = w0;
+                    int tabs = 0;
+                    for (int i = 0; i < PaneCounts[Math.Max(0, Math.Min(5, w.Layout))]; i++) if (w.Panes[i] != null) tabs += w.Panes[i].Tabs.Count;
+                    ToolStripItem it = items.Add(w.Name.Replace("&", "&&"), MainForm.LayoutIcon(w.Layout), delegate { LoadWorkspace(w); });
+                    it.ToolTipText = LayoutNames[Math.Max(0, Math.Min(5, w.Layout))] + " · 탭 " + tabs + "개";
+                }
+            }
+            if (lastBefore != null)
+            {
+                items.Add(new ToolStripSeparator());
+                items.Add("되돌리기: 불러오기 전 배치로", null, delegate { Workspace b = lastBefore; lastBefore = null; ApplyWorkspace(b); });
+            }
+        }
+
+        void SaveWorkspace()
+        {
+            FolderView v = ActiveView;
+            string name = InputBox.Show(this, "작업 공간 저장", "작업 공간 이름 (예: SP26-144 OA 대응):", v != null ? v.Title : "");
+            if (name == null || name.Trim().Length == 0) return;
+            name = name.Trim();
+            Workspace w = CaptureWorkspace(name);
+            int at = AppSettings.Workspaces.FindIndex(delegate (Workspace x) { return string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase); });
+            if (at >= 0)
+            {
+                if (!Ui.Ask(this, "'" + name + "' 작업 공간이 이미 있습니다. 지금 배치로 바꿀까요?")) return;
+                AppSettings.Workspaces[at] = w;
+            }
+            else AppSettings.Workspaces.Add(w);
+            AppSettings.Save();
+        }
+
+        void LoadWorkspace(Workspace w)
+        {
+            lastBefore = CaptureWorkspace("(불러오기 전 배치)");
+            ApplyWorkspace(w);
+        }
+
+        void ApplyWorkspace(Workspace w)
+        {
+            SaveRatios();
+            for (int i = 0; i < 4; i++) Panes[i].ReplaceTabs(w.Panes[i]);
+            AppSettings.Ratios[w.Layout] = new List<double>(w.Ratios);
+            ApplyLayout(w.Layout, false);
+            activePane = -1;
+            SetActivePane(Panes[Math.Max(0, Math.Min(VisiblePaneCount - 1, w.ActivePane))]);
+            Panes[activePane].FocusList();
+            UpdateTitle();
+        }
+
+        void ManageWorkspaces()
+        {
+            using (ListManagerDialog<Workspace> d = new ListManagerDialog<Workspace>("작업 공간 정리", AppSettings.Workspaces,
+                new string[] { "이름", "창 배치", "탭" }, new int[] { 260, 200, 80 },
+                delegate (Workspace w)
+                {
+                    int tabs = 0;
+                    foreach (PaneState ps in w.Panes) if (ps != null) tabs += ps.Tabs.Count;
+                    return new string[] { w.Name, LayoutNames[Math.Max(0, Math.Min(5, w.Layout))], tabs + "개" };
+                },
+                delegate (Workspace w) { return w.Name; },
+                delegate (Workspace w, string n) { w.Name = n; }))
+                d.ShowDialog(this);
+            AppSettings.Save();
+        }
+
         void SetAllPreview(bool on)
         {
             foreach (FolderView v in AllViews()) v.SetPreview(on);
@@ -623,15 +802,27 @@ namespace QuadPane
             if (name == null) return;
             AppSettings.Favorites.Add(new Favorite(name.Trim().Length == 0 ? v.Title : name.Trim(), p));
             AppSettings.Save();
+            RefreshTrees();
         }
 
         void ShowFavorites()
         {
-            using (FavoritesDialog d = new FavoritesDialog()) d.ShowDialog(this);
+            using (ListManagerDialog<Favorite> d = new ListManagerDialog<Favorite>("즐겨찾기 정리", AppSettings.Favorites,
+                new string[] { "이름", "경로" }, new int[] { 170, 330 },
+                delegate (Favorite f) { return new string[] { f.Name, f.Path }; },
+                delegate (Favorite f) { return f.Name; },
+                delegate (Favorite f, string n) { f.Name = n; }))
+                d.ShowDialog(this);
             AppSettings.Save();
+            RefreshTrees();
         }
 
-        void ShowSettings()
+        void RefreshTrees()
+        {
+            foreach (FolderView v in AllViews()) v.RefreshTree();
+        }
+
+        public void ShowSettings()
         {
             bool hidden = AppSettings.ShowHidden, sys = AppSettings.ShowSystem, handlers = AppSettings.UseHandlers;
             using (SettingsDialog d = new SettingsDialog())
@@ -639,7 +830,10 @@ namespace QuadPane
                 if (d.ShowDialog(this) != DialogResult.OK) return;
             }
             if (hidden != AppSettings.ShowHidden || sys != AppSettings.ShowSystem)
+            {
                 foreach (FolderView v in AllViews()) v.ApplySettings();
+                RefreshTrees();
+            }
             if (handlers != AppSettings.UseHandlers)
             {
                 PreviewHandlerHost.ClearCache();
@@ -672,13 +866,16 @@ namespace QuadPane
             "이동\n" +
             "  Enter 열기   Backspace·Alt+↑ 상위 폴더\n" +
             "  Alt+← 뒤로   Alt+→ 앞으로   F5 새로 고침\n" +
-            "  Ctrl+L·F4 주소 입력   Ctrl+F 필터   Ctrl+D 즐겨찾기 추가\n\n" +
+            "  Ctrl+L·Ctrl+G·F4 주소·사건번호 입력   Ctrl+F 필터   Ctrl+D 즐겨찾기 추가\n\n" +
             "파일\n" +
             "  Ctrl+C 복사   Ctrl+X 잘라내기   Ctrl+V 붙여넣기\n" +
             "  Del 휴지통   Shift+Del 완전히 삭제   F2 이름 바꾸기\n" +
             "  Ctrl+Shift+N 새 폴더   Ctrl+Shift+C 경로 복사   Alt+Enter 속성\n\n" +
+            "도구\n" +
+            "  Ctrl+Shift+F 검색   Shift+F2 두 창 폴더 비교   Ctrl+M 이름 일괄 바꾸기\n" +
+            "  Ctrl+Shift+S 작업 공간 저장   Ctrl+Shift+E 폴더 트리\n\n" +
             "미리보기\n" +
-            "  Alt+P 현재 탭 미리보기 창 켜기/끄기";
+            "  Alt+P 현재 탭 미리보기 창 켜기/끄기   Ctrl+V 캡처 그림을 png로 붙여넣기";
 
         // ---------- 단축키 ----------
         static Control FocusedControl(Form f)
@@ -717,6 +914,8 @@ namespace QuadPane
                 case Keys.F6: FocusPane((activePane + 1) % VisiblePaneCount); return true;
                 case Keys.Shift | Keys.F6: FocusPane((activePane - 1 + VisiblePaneCount) % VisiblePaneCount); return true;
                 case Keys.F1: ShowManual(); return true;
+                case Keys.Control | Keys.Shift | Keys.F: OpenSearch(); return true;
+                case Keys.Control | Keys.Shift | Keys.S: SaveWorkspace(); return true;
             }
             if (v != null)
             {
@@ -727,7 +926,9 @@ namespace QuadPane
                     case Keys.Alt | Keys.Up: v.GoUp(); return true;
                     case Keys.F5: v.Reload(true); return true;
                     case Keys.Alt | Keys.P: TogglePreviewActive(); return true;
+                    case Keys.Control | Keys.Shift | Keys.E: ToggleTreeActive(); return true;
                     case Keys.Control | Keys.L:
+                    case Keys.Control | Keys.G:
                     case Keys.Alt | Keys.D:
                     case Keys.F4: v.FocusAddress(); return true;
                     case Keys.Control | Keys.F:
@@ -740,6 +941,8 @@ namespace QuadPane
                     {
                         case Keys.Control | Keys.Shift | Keys.N: v.NewFolder(); return true;
                         case Keys.Control | Keys.Shift | Keys.C: v.CopyPath(); return true;
+                        case Keys.Control | Keys.M: v.BatchRename(); return true;
+                        case Keys.Shift | Keys.F2: OpenCompare(); return true;
                     }
                 }
                 if (inList)

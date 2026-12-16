@@ -15,14 +15,41 @@ namespace QuadPane
         public double PreviewRatio = 0.42;
         public int SortCol;
         public bool SortAsc = true;
-        public int ViewMode;   // 0 자세히, 1 큰 아이콘, 2 목록
+        public int ViewMode;   // 0 자세히, 1 큰 아이콘, 2 목록, 3 미리 보기 그림
         public int[] ColWidths;
+        public bool Tree;
+        public int TreeWidth = 220;   // 96 DPI 기준 픽셀
+
+        public TabState Clone()
+        {
+            TabState t = (TabState)MemberwiseClone();
+            if (ColWidths != null) t.ColWidths = (int[])ColWidths.Clone();
+            return t;
+        }
     }
 
     class PaneState
     {
         public List<TabState> Tabs = new List<TabState>();
         public int Active;
+    }
+
+    // 작업 공간: 창 배치·분할 비율·창마다 탭 구성을 이름 붙여 저장
+    class Workspace
+    {
+        public string Name;
+        public int Layout = 5;
+        public List<double> Ratios = new List<double>();
+        public PaneState[] Panes = new PaneState[4];
+        public int ActivePane;
+    }
+
+    // 연결 앱 (PDF 듀얼뷰어 · HWP&DOC 변환기 · 메일 경과 정리기 등)
+    class ExternalApp
+    {
+        public string Key = "", Name = "", Target = "", Args = "{files}", Exts = "", Web = "";
+        public bool PerFile;
+        public ExternalApp Clone() { return (ExternalApp)MemberwiseClone(); }
     }
 
     class Favorite
@@ -45,6 +72,11 @@ namespace QuadPane
         public static PaneState[] Panes = new PaneState[4];
         public static List<Favorite> Favorites = new List<Favorite>();
         public static List<string> History = new List<string>();
+        public static List<string> CaseRoots = new List<string>();
+        public static int CaseDepth = 3;
+        public static List<Workspace> Workspaces = new List<Workspace>();
+        public static List<ExternalApp> Apps = new List<ExternalApp>();
+        public static bool AppsLoaded;
         public static string DataDir;
         static string file;
 
@@ -102,47 +134,38 @@ namespace QuadPane
                     if (p.Length == 4) Bounds = new Rectangle(int.Parse(p[0], Inv), int.Parse(p[1], Inv), int.Parse(p[2], Inv), int.Parse(p[3], Inv));
                 }
                 foreach (XmlElement e in r.SelectNodes("ratios"))
-                {
-                    List<double> l = new List<double>();
-                    foreach (string s in e.GetAttribute("values").Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
-                    {
-                        double v;
-                        if (double.TryParse(s, NumberStyles.Float, Inv, out v)) l.Add(Math.Max(0.05, Math.Min(0.95, v)));
-                    }
-                    Ratios[Int(e, "layout", 0)] = l;
-                }
-                int pi = 0;
-                foreach (XmlElement pe in r.SelectNodes("pane"))
-                {
-                    if (pi >= 4) break;
-                    PaneState ps = new PaneState();
-                    ps.Active = Int(pe, "active", 0);
-                    foreach (XmlElement te in pe.SelectNodes("tab"))
-                    {
-                        TabState t = new TabState();
-                        t.Path = te.GetAttribute("path");
-                        t.Preview = Bool(te, "preview", true);
-                        double pr;
-                        if (double.TryParse(te.GetAttribute("previewRatio"), NumberStyles.Float, Inv, out pr)) t.PreviewRatio = Math.Max(0.1, Math.Min(0.85, pr));
-                        t.SortCol = Int(te, "sortCol", 0);
-                        t.SortAsc = Bool(te, "sortAsc", true);
-                        t.ViewMode = Int(te, "view", 0);
-                        string cw = te.GetAttribute("cols");
-                        if (!string.IsNullOrEmpty(cw))
-                        {
-                            string[] a = cw.Split(',');
-                            t.ColWidths = new int[a.Length];
-                            for (int k = 0; k < a.Length; k++) int.TryParse(a[k], NumberStyles.Integer, Inv, out t.ColWidths[k]);
-                        }
-                        ps.Tabs.Add(t);
-                    }
-                    Panes[pi++] = ps;
-                }
+                    Ratios[Int(e, "layout", 0)] = ParseRatios(e.GetAttribute("values"));
+                PaneState[] ps0 = ReadPanes(r);
+                for (int i = 0; i < 4; i++) Panes[i] = ps0[i];
                 Favorites.Clear();
                 foreach (XmlElement fe in r.SelectNodes("favorite"))
                     Favorites.Add(new Favorite(fe.GetAttribute("name"), fe.GetAttribute("path")));
                 History.Clear();
                 foreach (XmlElement he in r.SelectNodes("history")) History.Add(he.GetAttribute("path"));
+                CaseRoots.Clear();
+                foreach (XmlElement ce in r.SelectNodes("caseRoot")) { string cp = ce.GetAttribute("path"); if (cp.Length > 0) CaseRoots.Add(cp); }
+                CaseDepth = Math.Max(1, Math.Min(6, Int(r, "caseDepth", 3)));
+                Workspaces.Clear();
+                foreach (XmlElement we in r.SelectNodes("workspace"))
+                {
+                    Workspace w = new Workspace();
+                    w.Name = we.GetAttribute("name");
+                    w.Layout = Math.Max(0, Math.Min(5, Int(we, "layout", 5)));
+                    w.ActivePane = Int(we, "activePane", 0);
+                    w.Ratios = ParseRatios(we.GetAttribute("ratios"));
+                    w.Panes = ReadPanes(we);
+                    Workspaces.Add(w);
+                }
+                Apps.Clear();
+                foreach (XmlElement ae in r.SelectNodes("app"))
+                {
+                    ExternalApp a = new ExternalApp();
+                    a.Key = ae.GetAttribute("key"); a.Name = ae.GetAttribute("name"); a.Target = ae.GetAttribute("target");
+                    a.Args = ae.HasAttribute("args") ? ae.GetAttribute("args") : "{files}";
+                    a.Exts = ae.GetAttribute("exts"); a.Web = ae.GetAttribute("web"); a.PerFile = Bool(ae, "perFile", false);
+                    Apps.Add(a);
+                }
+                AppsLoaded = r.SelectNodes("app").Count > 0 || Bool(r, "appsSet", false);
                 if (!RestoreTabs) for (int i = 0; i < 4; i++) Panes[i] = new PaneState();
             }
             catch (Exception ex)
@@ -193,40 +216,18 @@ namespace QuadPane
                     w.WriteAttributeString("previewDelay", PreviewDelay.ToString(Inv));
                     w.WriteAttributeString("activePane", ActivePane.ToString(Inv));
                     w.WriteAttributeString("maximized", Maximized ? "1" : "0");
+                    w.WriteAttributeString("caseDepth", CaseDepth.ToString(Inv));
+                    w.WriteAttributeString("appsSet", AppsLoaded ? "1" : "0");
                     if (Bounds != Rectangle.Empty)
                         w.WriteAttributeString("bounds", string.Format(Inv, "{0},{1},{2},{3}", Bounds.X, Bounds.Y, Bounds.Width, Bounds.Height));
                     foreach (KeyValuePair<int, List<double>> kv in Ratios)
                     {
                         w.WriteStartElement("ratios");
                         w.WriteAttributeString("layout", kv.Key.ToString(Inv));
-                        List<string> vs = new List<string>();
-                        foreach (double v in kv.Value) vs.Add(v.ToString("0.####", Inv));
-                        w.WriteAttributeString("values", string.Join(",", vs.ToArray()));
+                        w.WriteAttributeString("values", JoinRatios(kv.Value));
                         w.WriteEndElement();
                     }
-                    foreach (PaneState ps in Panes)
-                    {
-                        w.WriteStartElement("pane");
-                        w.WriteAttributeString("active", ps.Active.ToString(Inv));
-                        foreach (TabState t in ps.Tabs)
-                        {
-                            w.WriteStartElement("tab");
-                            w.WriteAttributeString("path", t.Path ?? "");
-                            w.WriteAttributeString("preview", t.Preview ? "1" : "0");
-                            w.WriteAttributeString("previewRatio", t.PreviewRatio.ToString("0.####", Inv));
-                            w.WriteAttributeString("sortCol", t.SortCol.ToString(Inv));
-                            w.WriteAttributeString("sortAsc", t.SortAsc ? "1" : "0");
-                            w.WriteAttributeString("view", t.ViewMode.ToString(Inv));
-                            if (t.ColWidths != null)
-                            {
-                                List<string> cs = new List<string>();
-                                foreach (int c in t.ColWidths) cs.Add(c.ToString(Inv));
-                                w.WriteAttributeString("cols", string.Join(",", cs.ToArray()));
-                            }
-                            w.WriteEndElement();
-                        }
-                        w.WriteEndElement();
-                    }
+                    WritePanes(w, Panes);
                     foreach (Favorite f in Favorites)
                     {
                         w.WriteStartElement("favorite");
@@ -240,12 +241,124 @@ namespace QuadPane
                         w.WriteAttributeString("path", h);
                         w.WriteEndElement();
                     }
+                    foreach (string c in CaseRoots)
+                    {
+                        w.WriteStartElement("caseRoot");
+                        w.WriteAttributeString("path", c);
+                        w.WriteEndElement();
+                    }
+                    foreach (Workspace ws0 in Workspaces)
+                    {
+                        w.WriteStartElement("workspace");
+                        w.WriteAttributeString("name", ws0.Name ?? "");
+                        w.WriteAttributeString("layout", ws0.Layout.ToString(Inv));
+                        w.WriteAttributeString("activePane", ws0.ActivePane.ToString(Inv));
+                        w.WriteAttributeString("ratios", JoinRatios(ws0.Ratios));
+                        WritePanes(w, ws0.Panes);
+                        w.WriteEndElement();
+                    }
+                    foreach (ExternalApp a in Apps)
+                    {
+                        w.WriteStartElement("app");
+                        w.WriteAttributeString("key", a.Key ?? "");
+                        w.WriteAttributeString("name", a.Name ?? "");
+                        w.WriteAttributeString("target", a.Target ?? "");
+                        w.WriteAttributeString("args", a.Args ?? "");
+                        w.WriteAttributeString("exts", a.Exts ?? "");
+                        w.WriteAttributeString("web", a.Web ?? "");
+                        w.WriteAttributeString("perFile", a.PerFile ? "1" : "0");
+                        w.WriteEndElement();
+                    }
                     w.WriteEndElement();
                 }
                 if (File.Exists(file)) File.Delete(file);
                 File.Move(tmp, file);
             }
             catch (Exception ex) { Program.Log(ex); }
+        }
+
+        static List<double> ParseRatios(string text)
+        {
+            List<double> l = new List<double>();
+            foreach (string x in (text ?? "").Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                double v;
+                if (double.TryParse(x, NumberStyles.Float, Inv, out v)) l.Add(Math.Max(0.05, Math.Min(0.95, v)));
+            }
+            return l;
+        }
+
+        static string JoinRatios(List<double> l)
+        {
+            List<string> vs = new List<string>();
+            if (l != null) foreach (double v in l) vs.Add(v.ToString("0.####", Inv));
+            return string.Join(",", vs.ToArray());
+        }
+
+        static PaneState[] ReadPanes(XmlElement parent)
+        {
+            PaneState[] res = new PaneState[4];
+            for (int i = 0; i < 4; i++) res[i] = new PaneState();
+            int pi = 0;
+            foreach (XmlElement pe in parent.SelectNodes("pane"))
+            {
+                if (pi >= 4) break;
+                PaneState ps = new PaneState();
+                ps.Active = Int(pe, "active", 0);
+                foreach (XmlElement te in pe.SelectNodes("tab"))
+                {
+                    TabState t = new TabState();
+                    t.Path = te.GetAttribute("path");
+                    t.Preview = Bool(te, "preview", true);
+                    double pr;
+                    if (double.TryParse(te.GetAttribute("previewRatio"), NumberStyles.Float, Inv, out pr)) t.PreviewRatio = Math.Max(0.1, Math.Min(0.85, pr));
+                    t.SortCol = Int(te, "sortCol", 0);
+                    t.SortAsc = Bool(te, "sortAsc", true);
+                    t.ViewMode = Math.Max(0, Math.Min(3, Int(te, "view", 0)));
+                    t.Tree = Bool(te, "tree", false);
+                    t.TreeWidth = Math.Max(80, Math.Min(800, Int(te, "treeWidth", 220)));
+                    string cw = te.GetAttribute("cols");
+                    if (!string.IsNullOrEmpty(cw))
+                    {
+                        string[] a = cw.Split(',');
+                        t.ColWidths = new int[a.Length];
+                        for (int k = 0; k < a.Length; k++) int.TryParse(a[k], NumberStyles.Integer, Inv, out t.ColWidths[k]);
+                    }
+                    ps.Tabs.Add(t);
+                }
+                res[pi++] = ps;
+            }
+            return res;
+        }
+
+        static void WritePanes(XmlWriter w, PaneState[] panes)
+        {
+            foreach (PaneState ps in panes)
+            {
+                w.WriteStartElement("pane");
+                w.WriteAttributeString("active", (ps == null ? 0 : ps.Active).ToString(Inv));
+                if (ps != null)
+                    foreach (TabState t in ps.Tabs)
+                    {
+                        w.WriteStartElement("tab");
+                        w.WriteAttributeString("path", t.Path ?? "");
+                        w.WriteAttributeString("preview", t.Preview ? "1" : "0");
+                        w.WriteAttributeString("previewRatio", t.PreviewRatio.ToString("0.####", Inv));
+                        w.WriteAttributeString("sortCol", t.SortCol.ToString(Inv));
+                        w.WriteAttributeString("sortAsc", t.SortAsc ? "1" : "0");
+                        w.WriteAttributeString("view", t.ViewMode.ToString(Inv));
+                        w.WriteAttributeString("tree", t.Tree ? "1" : "0");
+                        w.WriteAttributeString("treeWidth", t.TreeWidth.ToString(Inv));
+                        if (t.ColWidths != null)
+                        {
+                            List<string> cs = new List<string>();
+                            foreach (int c in t.ColWidths) cs.Add(c.ToString(Inv));
+                            w.WriteAttributeString("cols", string.Join(",", cs.ToArray()));
+                        }
+                        w.WriteEndElement();
+                    }
+                w.WriteEndElement();
+            }
         }
 
         static int Int(XmlElement e, string name, int def)

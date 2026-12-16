@@ -54,6 +54,23 @@ namespace QuadPane
             set { Strip.PaneActive = value; }
         }
 
+        // 작업 공간을 불러올 때 탭을 통째로 바꿈
+        public void ReplaceTabs(PaneState ps)
+        {
+            foreach (FolderView v in Views) { content.Controls.Remove(v); v.Dispose(); }
+            Views.Clear();
+            active = -1;
+            if (ps == null || ps.Tabs.Count == 0)
+            {
+                ps = new PaneState();
+                TabState t = new TabState(); t.Path = FolderView.PC;
+                ps.Tabs.Add(t);
+            }
+            foreach (TabState t in ps.Tabs) AddTab(t.Clone(), false, -1);
+            Select(Math.Max(0, Math.Min(Views.Count - 1, ps.Active)));
+            RefreshTitles();
+        }
+
         public FolderView AddTab(TabState st, bool activate, int at)
         {
             FolderView v = new FolderView(main);

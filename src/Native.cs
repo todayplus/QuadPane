@@ -79,6 +79,36 @@ namespace QuadPane
             public int iImage; public int iOrder; public uint type; public IntPtr pvFilter; public uint state;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAP
+        {
+            public int bmType, bmWidth, bmHeight, bmWidthBytes; public ushort bmPlanes, bmBitsPixel; public IntPtr bmBits;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAPINFO
+        {
+            public uint biSize; public int biWidth, biHeight; public ushort biPlanes, biBitCount; public uint biCompression, biSizeImage;
+            public int biXPelsPerMeter, biYPelsPerMeter; public uint biClrUsed, biClrImportant;
+            public uint c0, c1, c2, c3;   // 색상표 자리 (32비트 BI_RGB에서는 쓰이지 않음)
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct PROPSPEC { public uint ulKind; public IntPtr data; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct FULLPROPSPEC { public Guid guidPropSet; public PROPSPEC psProperty; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct STAT_CHUNK
+        {
+            public uint idChunk; public int breakType; public int flags; public uint locale; public FULLPROPSPEC attribute;
+            public uint idChunkSource, cwcStartSource, cwcLenSource;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct FILTERREGION { public uint idChunk, cwcStart, cwcExtent; }
+
         // ---------- 상수 ----------
         public const uint SHGFI_ICON = 0x100, SHGFI_DISPLAYNAME = 0x200, SHGFI_TYPENAME = 0x400, SHGFI_SYSICONINDEX = 0x4000,
             SHGFI_LARGEICON = 0x0, SHGFI_SMALLICON = 0x1, SHGFI_USEFILEATTRIBUTES = 0x10;
@@ -176,6 +206,19 @@ namespace QuadPane
         [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr hObject);
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] public static extern int SetWindowTheme(IntPtr hWnd, string pszSubAppName, string pszSubIdList);
 
+        [DllImport("gdi32.dll", EntryPoint = "GetObjectW")] public static extern int GetObject(IntPtr h, int c, out BITMAP pv);
+        [DllImport("gdi32.dll")] public static extern int GetDIBits(IntPtr hdc, IntPtr hbmp, uint uStartScan, uint cScanLines, [Out] byte[] lpvBits, ref BITMAPINFO lpbi, uint uUsage);
+        [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        // ---------- 본문 추출(IFilter) · 끌어 놓은 첨부(가상 파일) ----------
+        [DllImport("query.dll", CharSet = CharSet.Unicode)] public static extern int LoadIFilter(string pwcsPath, IntPtr pUnkOuter, out IntPtr ppIUnk);
+        [DllImport("ole32.dll")] public static extern void ReleaseStgMedium(ref ComTypes.STGMEDIUM pmedium);
+        [DllImport("ole32.dll", CharSet = CharSet.Unicode)] public static extern int StgCreateDocfile(string pwcsName, uint grfMode, uint reserved, out IStorage ppstgOpen);
+        [DllImport("kernel32.dll")] public static extern IntPtr GlobalLock(IntPtr hMem);
+        [DllImport("kernel32.dll")] public static extern bool GlobalUnlock(IntPtr hMem);
+        [DllImport("kernel32.dll")] public static extern UIntPtr GlobalSize(IntPtr hMem);
+
         // ---------- 보조 함수 ----------
         public static void SetCue(System.Windows.Forms.Control c, string text)
         {
@@ -211,39 +254,34 @@ namespace QuadPane
             return null;
         }
 
-        // 32비트 비트맵(알파 포함)을 투명도를 살려 Bitmap으로 옮김
+        // 셸 그림(HBITMAP)을 Bitmap으로 옮김.
+        // GDI+ 메모리를 통째로 복사하면 아래→위로 저장된 그림에서 메모리 밖을 읽어 앱이 꺼질 수 있으므로
+        // GetDIBits로 항상 위→아래 32비트 픽셀을 받아 줄 단위로 복사한다.
         public static Bitmap HBitmapToBitmap(IntPtr hbm)
         {
-            Bitmap tmp = Image.FromHbitmap(hbm);
-            if (Image.GetPixelFormatSize(tmp.PixelFormat) < 32) return tmp;
+            BITMAP bm;
+            if (GetObject(hbm, Marshal.SizeOf(typeof(BITMAP)), out bm) == 0) return null;
+            int w = bm.bmWidth, h = Math.Abs(bm.bmHeight);
+            if (w <= 0 || h <= 0 || (long)w * h > 64L * 1024 * 1024) return null;
+            BITMAPINFO bi = new BITMAPINFO();
+            bi.biSize = 40; bi.biWidth = w; bi.biHeight = -h; bi.biPlanes = 1; bi.biBitCount = 32; bi.biCompression = 0;
+            byte[] bits = new byte[w * h * 4];
+            IntPtr dc = GetDC(IntPtr.Zero);
+            try { if (GetDIBits(dc, hbm, 0, (uint)h, bits, ref bi, 0) == 0) return null; }
+            finally { ReleaseDC(IntPtr.Zero, dc); }
+            bool anyAlpha = false;
+            if (bm.bmBitsPixel == 32) for (int i = 3; i < bits.Length; i += 4) { if (bits[i] != 0) { anyAlpha = true; break; } }
+            if (!anyAlpha) for (int i = 3; i < bits.Length; i += 4) bits[i] = 255;
+            Bitmap res = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+            BitmapData d = res.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
             try
             {
-                Rectangle r = new Rectangle(0, 0, tmp.Width, tmp.Height);
-                BitmapData src = tmp.LockBits(r, ImageLockMode.ReadOnly, tmp.PixelFormat);
-                int bytes = Math.Abs(src.Stride) * tmp.Height;
-                byte[] buf = new byte[bytes];
-                Marshal.Copy(src.Scan0, buf, 0, bytes);
-                tmp.UnlockBits(src);
-                bool anyAlpha = false;
-                for (int i = 3; i < bytes; i += 4) { if (buf[i] != 0) { anyAlpha = true; break; } }
-                if (!anyAlpha) for (int i = 3; i < bytes; i += 4) buf[i] = 255;
-                Bitmap res = new Bitmap(tmp.Width, tmp.Height, PixelFormat.Format32bppPArgb);
-                BitmapData dst = res.LockBits(r, ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
-                if (dst.Stride == src.Stride) Marshal.Copy(buf, 0, dst.Scan0, bytes);
-                else
-                {
-                    int row = tmp.Width * 4;
-                    for (int y = 0; y < tmp.Height; y++)
-                        Marshal.Copy(buf, y * Math.Abs(src.Stride), (IntPtr)(dst.Scan0.ToInt64() + (long)y * dst.Stride), row);
-                }
-                res.UnlockBits(dst);
-                tmp.Dispose();
-                return res;
+                int row = w * 4;
+                for (int y = 0; y < h; y++)
+                    Marshal.Copy(bits, y * row, new IntPtr(d.Scan0.ToInt64() + (long)y * d.Stride), row);
             }
-            catch
-            {
-                return tmp;
-            }
+            finally { res.UnlockBits(d); }
+            return res;
         }
     }
 
@@ -369,4 +407,34 @@ namespace QuadPane
 
     [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
     class ShellLinkCoClass { }
+
+    [ComImport, Guid("89BCB740-6119-101A-BCB7-00DD010655AF"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IFilter
+    {
+        [PreserveSig] int Init(uint grfFlags, uint cAttributes, IntPtr aAttributes, out uint pdwFlags);
+        [PreserveSig] int GetChunk(out Native.STAT_CHUNK pStat);
+        [PreserveSig] int GetText(ref uint pcwcBuffer, IntPtr awcBuffer);
+        [PreserveSig] int GetValue(out IntPtr ppPropValue);
+        [PreserveSig] int BindRegion(Native.FILTERREGION origPos, [In] ref Guid riid, out IntPtr ppunk);
+    }
+
+    [ComImport, Guid("0000000b-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IStorage
+    {
+        [PreserveSig] int CreateStream([MarshalAs(UnmanagedType.LPWStr)] string pwcsName, uint grfMode, uint reserved1, uint reserved2, out IntPtr ppstm);
+        [PreserveSig] int OpenStream([MarshalAs(UnmanagedType.LPWStr)] string pwcsName, IntPtr reserved1, uint grfMode, uint reserved2, out IntPtr ppstm);
+        [PreserveSig] int CreateStorage([MarshalAs(UnmanagedType.LPWStr)] string pwcsName, uint grfMode, uint reserved1, uint reserved2, out IntPtr ppstg);
+        [PreserveSig] int OpenStorage([MarshalAs(UnmanagedType.LPWStr)] string pwcsName, IntPtr pstgPriority, uint grfMode, IntPtr snbExclude, uint reserved, out IntPtr ppstg);
+        [PreserveSig] int CopyTo(uint ciidExclude, IntPtr rgiidExclude, IntPtr snbExclude, IStorage pstgDest);
+        [PreserveSig] int MoveElementTo([MarshalAs(UnmanagedType.LPWStr)] string pwcsName, IStorage pstgDest, [MarshalAs(UnmanagedType.LPWStr)] string pwcsNewName, uint grfFlags);
+        [PreserveSig] int Commit(uint grfCommitFlags);
+        [PreserveSig] int Revert();
+        [PreserveSig] int EnumElements(uint reserved1, IntPtr reserved2, uint reserved3, out IntPtr ppenum);
+        [PreserveSig] int DestroyElement([MarshalAs(UnmanagedType.LPWStr)] string pwcsName);
+        [PreserveSig] int RenameElement([MarshalAs(UnmanagedType.LPWStr)] string pwcsOldName, [MarshalAs(UnmanagedType.LPWStr)] string pwcsNewName);
+        [PreserveSig] int SetElementTimes([MarshalAs(UnmanagedType.LPWStr)] string pwcsName, IntPtr pctime, IntPtr patime, IntPtr pmtime);
+        [PreserveSig] int SetClass([In] ref Guid clsid);
+        [PreserveSig] int SetStateBits(uint grfStateBits, uint grfMask);
+        [PreserveSig] int Stat(IntPtr pstatstg, uint grfStatFlag);
+    }
 }

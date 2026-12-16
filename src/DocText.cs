@@ -69,7 +69,9 @@ namespace QuadPane
         }
 
         // ---------- HWP 5.0 (복합 문서) ----------
-        public static Result Hwp(string path)
+        public static Result Hwp(string path) { return Hwp(path, true); }
+
+        public static Result Hwp(string path, bool image)
         {
             Result r = new Result();
             byte[] data = ReadAll(path, 300L * 1024 * 1024);
@@ -79,7 +81,7 @@ namespace QuadPane
                 throw new InvalidDataException("HWP 5.0 형식이 아닙니다");
             uint props = BitConverter.ToUInt32(hdr, 36);
             bool compressed = (props & 1) != 0, password = (props & 2) != 0, dist = (props & 4) != 0;
-            r.Image = LoadImage(c.Read("PrvImage"));
+            if (image) r.Image = LoadImage(c.Read("PrvImage"));
             StringBuilder sb = new StringBuilder();
             if (!password && !dist)
             {
@@ -187,7 +189,9 @@ namespace QuadPane
         }
 
         // ---------- HWPX · DOCX · PPTX · XLSX (ZIP + XML) ----------
-        public static Result Zipped(string path)
+        public static Result Zipped(string path) { return Zipped(path, true); }
+
+        public static Result Zipped(string path, bool image)
         {
             string ext = Path.GetExtension(path).ToLowerInvariant();
             Result r = new Result();
@@ -197,7 +201,7 @@ namespace QuadPane
                 StringBuilder sb = new StringBuilder();
                 if (ext == ".hwpx" || ext == ".hwtx")
                 {
-                    r.Image = LoadImage(EntryBytes(z, "Preview/PrvImage.png"));
+                    if (image) r.Image = LoadImage(EntryBytes(z, "Preview/PrvImage.png"));
                     foreach (ZipArchiveEntry e in Numbered(z, @"^Contents/section(\d+)\.xml$")) XmlText(e, sb);
                     if (sb.Length == 0)
                     {
@@ -225,7 +229,7 @@ namespace QuadPane
                     ZipArchiveEntry e = z.GetEntry("word/document.xml");
                     if (e != null) XmlText(e, sb);
                 }
-                if (r.Image == null)
+                if (image && r.Image == null)
                 {
                     foreach (string t in new string[] { "docProps/thumbnail.jpeg", "docProps/thumbnail.jpg", "docProps/thumbnail.png", "docProps/thumbnail.emf", "docProps/thumbnail.wmf" })
                     {

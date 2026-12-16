@@ -18,30 +18,15 @@ namespace QuadPane
         public int Icon = -2;
     }
 
-    // 시스템 아이콘을 쓰는 가상 목록
-    class FileListView : ListView
+    // 시스템 아이콘 목록을 같이 쓰는 목록 (닫혀도 시스템 아이콘 목록을 지우지 않음)
+    class ShareListView : ListView
     {
-        public FileListView()
-        {
-            DoubleBuffered = true;
-            VirtualMode = true;
-            View = View.Details;
-            FullRowSelect = true;
-            HideSelection = false;
-            MultiSelect = true;
-            AllowDrop = true;
-            BorderStyle = BorderStyle.None;
-            HeaderStyle = ColumnHeaderStyle.Clickable;
-            AllowColumnReorder = true;
-            LabelEdit = false;
-        }
-
         protected override CreateParams CreateParams
         {
             get
             {
                 CreateParams cp = base.CreateParams;
-                cp.Style |= 0x40;   // LVS_SHAREIMAGELISTS: 시스템 아이콘 목록을 지우지 않음
+                cp.Style |= 0x40;   // LVS_SHAREIMAGELISTS
                 return cp;
             }
         }
@@ -59,9 +44,28 @@ namespace QuadPane
             try
             {
                 Native.SendMessage(Handle, Native.LVM_SETIMAGELIST, (IntPtr)Native.LVSIL_SMALL, Shell.SmallImageList);
-                Native.SendMessage(Handle, Native.LVM_SETIMAGELIST, (IntPtr)Native.LVSIL_NORMAL, Shell.LargeImageList);
+                if (LargeImageList == null) Native.SendMessage(Handle, Native.LVM_SETIMAGELIST, (IntPtr)Native.LVSIL_NORMAL, Shell.LargeImageList);
             }
             catch { }
+        }
+    }
+
+    // 시스템 아이콘을 쓰는 가상 목록
+    class FileListView : ShareListView
+    {
+        public FileListView()
+        {
+            DoubleBuffered = true;
+            VirtualMode = true;
+            View = View.Details;
+            FullRowSelect = true;
+            HideSelection = false;
+            MultiSelect = true;
+            AllowDrop = true;
+            BorderStyle = BorderStyle.None;
+            HeaderStyle = ColumnHeaderStyle.Clickable;
+            AllowColumnReorder = true;
+            LabelEdit = false;
         }
 
         public void SetItemStateBit(int index, uint bit, bool on)
@@ -123,7 +127,21 @@ namespace QuadPane
         bool suppressFilter;
 
         readonly Panel nav, status;
-        readonly IconButton bBack, bFwd, bUp, bRefresh, bFav, bView, bPreview;
+        readonly IconButton bBack, bFwd, bUp, bRefresh, bFav, bView, bPreview, bTree;
+        readonly Panel treePanel, body;
+        readonly Splitter treeSplitter;
+        FolderTree tree;
+        bool treeOn, treeDragging; int treeWidth = 220;
+        // 미리 보기 그림(썸네일) 보기
+        readonly ImageList thumbs;
+        readonly Dictionary<string, int> thumbIdx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, int> viewIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        readonly Stack<string> thumbQueue = new Stack<string>();
+        readonly HashSet<string> thumbQueued = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly object thumbLock = new object();
+        Thread thumbThread;
+        int thumbGen;
+        List<ExternalApp> menuApps = new List<ExternalApp>();
         readonly ComboBox addr;
         readonly TextBox filterBox;
         readonly SplitContainer split;
@@ -168,6 +186,7 @@ namespace QuadPane
             bFav = new IconButton(Ui.G("", "★"), "즐겨찾기 · 빠른 이동");
             bView = new IconButton(Ui.G("", "≡"), "보기 방식 · 정렬");
             bPreview = new IconButton(Ui.G("", "미리"), "미리보기 창 켜기/끄기 (Alt+P)");
+            bTree = new IconButton(Ui.G("", "트리"), "폴더 트리 켜기/끄기 (Ctrl+Shift+E)");
             addr = new ComboBox();
             addr.DropDownStyle = ComboBoxStyle.DropDown;
             addr.Font = Ui.Font;
@@ -180,7 +199,8 @@ namespace QuadPane
             catch { }
             filterBox = new TextBox();
             filterBox.Font = Ui.Font;
-            nav.Controls.AddRange(new Control[] { bBack, bFwd, bUp, bRefresh, addr, filterBox, bFav, bView, bPreview });
+            nav.Controls.AddRange(new Control[] { bBack, bFwd, bUp, bRefresh, addr, filterBox, bTree, bFav, bView, bPreview });
+            new ToolTip().SetToolTip(addr, "폴더 경로를 입력하세요. 사건번호·폴더 이름 일부(예: SP26-144)를 넣으면\n설정한 사건 폴더 기준 위치에서 찾아갑니다. (Ctrl+L, Ctrl+G)");
             nav.Resize += delegate { LayoutNav(); };
             nav.Paint += delegate (object s, PaintEventArgs e) { using (Pen p = new Pen(Ui.Line)) e.Graphics.DrawLine(p, 0, nav.Height - 1, nav.Width, nav.Height - 1); };
 
@@ -189,6 +209,7 @@ namespace QuadPane
             bUp.Click += delegate { GoUp(); FocusList(); };
             bRefresh.Click += delegate { Reload(true); };
             bPreview.Click += delegate { TogglePreview(); };
+            bTree.Click += delegate { ToggleTree(); };
             bFav.Click += delegate { ShowFavMenu(); };
             bView.Click += delegate { ShowViewMenu(bView, new Point(0, bView.Height)); };
             addr.KeyDown += AddrKeyDown;
@@ -252,7 +273,41 @@ namespace QuadPane
             Preview.HandlerLoaded += delegate { Refocus(); refocusTimer.Stop(); refocusTimer.Start(); };
             split.Panel2.Controls.Add(Preview);
 
-            Controls.Add(split);
+            // 왼쪽 폴더 트리 영역 (켜고 끌 때 Visible만 바꿈)
+            body = new Panel();
+            body.Dock = DockStyle.Fill;
+            body.BackColor = Color.White;
+            treePanel = new Panel();
+            treePanel.Dock = DockStyle.Left;
+            treePanel.Width = Ui.S(220);
+            treePanel.BackColor = Color.White;
+            treePanel.Visible = false;
+            treeSplitter = new Splitter();
+            treeSplitter.Dock = DockStyle.Left;
+            treeSplitter.Width = Math.Max(4, Ui.S(5));
+            treeSplitter.BackColor = Ui.Line;
+            treeSplitter.MinSize = Ui.S(80);
+            treeSplitter.MinExtra = Ui.S(200);
+            treeSplitter.Visible = false;
+            // 사용자가 경계선을 끌었을 때만 폭을 기억 (창 크기 변화로 생긴 이동은 무시)
+            treeSplitter.SplitterMoving += delegate { treeDragging = true; };
+            treeSplitter.SplitterMoved += delegate
+            {
+                if (treeOn && treeDragging) treeWidth = Math.Max(80, (int)(treePanel.Width / Ui.Scale));
+                treeDragging = false;
+            };
+            body.Controls.Add(split);
+            body.Controls.Add(treeSplitter);
+            body.Controls.Add(treePanel);
+            body.Resize += delegate { FitTree(); };
+
+            thumbs = new ImageList();
+            thumbs.ColorDepth = ColorDepth.Depth32Bit;
+            thumbs.ImageSize = new Size(ThumbSize, ThumbSize);
+            // 그림 모음을 먼저 만들어 두면 Add가 그림을 바로 복사하므로, 넣은 뒤 원본을 지워도 안전함
+            IntPtr thumbsHandle = thumbs.Handle;
+
+            Controls.Add(body);
             Controls.Add(status);
             Controls.Add(nav);
 
@@ -297,7 +352,7 @@ namespace QuadPane
             int y = (h - bh) / 2, x = Ui.S(3);
             foreach (IconButton b in new IconButton[] { bBack, bFwd, bUp, bRefresh }) { b.Location = new Point(x, y); x += bw; }
             int right = nav.Width - Ui.S(3);
-            foreach (IconButton b in new IconButton[] { bPreview, bView, bFav }) { right -= bw; b.Location = new Point(right, y); }
+            foreach (IconButton b in new IconButton[] { bPreview, bView, bFav, bTree }) { right -= bw; b.Location = new Point(right, y); }
             int fw = nav.Width > Ui.S(560) ? Ui.S(140) : nav.Width > Ui.S(420) ? Ui.S(96) : 0;
             filterBox.Visible = fw > 0;
             if (fw > 0)
@@ -321,6 +376,8 @@ namespace QuadPane
             t.ViewMode = viewMode;
             t.ColWidths = new int[List.Columns.Count];
             for (int i = 0; i < List.Columns.Count; i++) t.ColWidths[i] = List.Columns[i].Width;
+            t.Tree = treeOn;
+            t.TreeWidth = treeWidth;
             return t;
         }
 
@@ -336,6 +393,8 @@ namespace QuadPane
                     if (t.ColWidths[i] > 10) List.Columns[i].Width = t.ColWidths[i];
             SetViewMode(t.ViewMode);
             ApplyPreviewSplit();
+            treeWidth = Math.Max(80, t.TreeWidth);
+            if (t.Tree) SetTree(true);
             string p = t.Path;
             if (string.IsNullOrEmpty(p)) p = PC;
             Navigate(p, false, null);
@@ -370,6 +429,17 @@ namespace QuadPane
 
         public void Navigate(string target, bool addHistory, string select)
         {
+            string raw = (target ?? "").Trim().Trim('"').Trim();
+            if (Normalize(raw) != PC && CaseFinder.LooksLikeQuery(raw))
+            {
+                // 지금 폴더 안의 이름이면 그리로, 아니면 사건 폴더 기준 위치에서 찾기
+                if (path != null && path != PC)
+                {
+                    string rel = System.IO.Path.Combine(path, raw);
+                    if (Directory.Exists(rel) || File.Exists(rel)) { target = rel; raw = null; }
+                }
+                if (raw != null) { FindCase(raw); return; }
+            }
             string np = Normalize(target);
             if (np == null) { Ui.Error(FindForm(), "경로를 찾을 수 없습니다.\n" + target); UpdateAddress(true); return; }
             if (np != PC && !Directory.Exists(np))
@@ -402,6 +472,51 @@ namespace QuadPane
             CommitRename(false);
             pendingSelect = select;
             StartLoad(np);
+        }
+
+        void FindCase(string q)
+        {
+            if (AppSettings.CaseRoots.Count == 0)
+            {
+                UpdateAddress(true);
+                if (Ui.Ask(FindForm(), "'" + q + "'(으)로 폴더를 찾으려면 사건 폴더 기준 위치를 먼저 정해야 합니다.\n(예: D:\\사건, \\\\서버\\사건)\n\n지금 정할까요?"))
+                    main.ShowSettings();
+                return;
+            }
+            stLeft.Text = "'" + q + "' 찾는 중...";
+            List<string> roots = new List<string>(AppSettings.CaseRoots);
+            int depth = AppSettings.CaseDepth;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<string> res = null;
+                try { res = CaseFinder.Find(roots, q, depth, 40, 300000); } catch (Exception ex) { Program.Log(ex); }
+                Program.Post(delegate
+                {
+                    if (IsDisposed) return;
+                    UpdateStatus();
+                    if (res == null || res.Count == 0)
+                    {
+                        UpdateAddress(true);
+                        Ui.Info(FindForm(), "'" + q + "'이(가) 들어간 폴더를 찾지 못했습니다.\n\n찾은 위치: " + string.Join(", ", roots.ToArray()) + " (하위 " + depth + "단계까지)\n도구 → 설정에서 기준 위치를 바꿀 수 있습니다.");
+                    }
+                    else if (res.Count == 1) { Navigate(res[0], true, null); FocusList(); }
+                    else ShowCaseChoices(res);
+                });
+            });
+        }
+
+        void ShowCaseChoices(List<string> res)
+        {
+            ContextMenuStrip m = new ContextMenuStrip();
+            foreach (string r in res)
+            {
+                string p = r;
+                string parent = System.IO.Path.GetDirectoryName(p) ?? "";
+                ToolStripItem it = m.Items.Add(System.IO.Path.GetFileName(p) + "      " + parent, null, delegate { Navigate(p, true, null); FocusList(); });
+                it.ToolTipText = p;
+            }
+            ShowAndDispose(m, addr.PointToScreen(new Point(0, addr.Height)));
+            if (m.Items.Count > 0) m.Items[0].Select();
         }
 
         public void GoBack()
@@ -566,6 +681,7 @@ namespace QuadPane
                 AppSettings.AddHistory(np);
                 if (filter != "") { suppressFilter = true; filterBox.Text = ""; suppressFilter = false; filter = ""; }
             }
+            if (!samePath) ResetThumbs();
             path = np;
             loadError = err;
             freeSpace = free;
@@ -596,6 +712,7 @@ namespace QuadPane
             UpdateNavButtons();
             UpdateStatus();
             SetupWatcher();
+            if (!samePath && treeOn && tree != null) tree.SyncTo(path);
             if (!samePath && PathChanged != null) PathChanged(this, EventArgs.Empty);
             if (pendingRename) { pendingRename = false; BeginRename(); }
             UpdatePreview(false);
@@ -622,11 +739,13 @@ namespace QuadPane
             if (path != PC) v.Sort(Compare);
             view = v;
             lvCache = new ListViewItem[v.Count];
+            viewIndex.Clear();
+            for (int i = 0; i < v.Count; i++) viewIndex[v[i].Path] = i;
             try { List.VirtualListSize = v.Count; } catch (Exception ex) { Program.Log(ex); }
             List.Invalidate();
         }
 
-        static int NameCmp(string a, string b)
+        public static int NameCmp(string a, string b)
         {
             if (Native.IsWindows) { try { return Native.StrCmpLogicalW(a, b); } catch { } }
             return string.Compare(a, b, StringComparison.CurrentCultureIgnoreCase);
@@ -701,8 +820,14 @@ namespace QuadPane
             if (li == null)
             {
                 FileItem f = view[i];
-                if (f.Icon == -2) f.Icon = Shell.IconIndex(f.Path, f.IsDir, f.IsDrive);
-                li = new ListViewItem(f.Name, f.Icon);
+                int img;
+                if (viewMode == 3) img = ThumbImage(f);
+                else
+                {
+                    if (f.Icon == -2) f.Icon = Shell.IconIndex(f.Path, f.IsDir, f.IsDrive);
+                    img = f.Icon;
+                }
+                li = new ListViewItem(f.Name, img);
                 if (path == PC)
                 {
                     li.SubItems.Add(f.IsDrive && f.Total > 0 ? Ui.Size(f.Free) : "");
@@ -881,6 +1006,7 @@ namespace QuadPane
             bFwd.Enabled = fwd.Count > 0;
             bUp.Enabled = path != null && path != PC;
             bPreview.Checked = previewOn;
+            bTree.Checked = treeOn;
         }
 
         // ---------- 감시 (다른 프로그램이 바꾼 내용 자동 반영) ----------
@@ -933,14 +1059,163 @@ namespace QuadPane
 
         public void SetViewMode(int m)
         {
-            viewMode = Math.Max(0, Math.Min(2, m));
-            View v = viewMode == 1 ? View.LargeIcon : viewMode == 2 ? View.List : View.Details;
-            if (List.View != v)
+            int old = viewMode;
+            viewMode = Math.Max(0, Math.Min(3, m));
+            View v = viewMode == 1 || viewMode == 3 ? View.LargeIcon : viewMode == 2 ? View.List : View.Details;
+            if (viewMode == 3) { if (List.LargeImageList != thumbs) List.LargeImageList = thumbs; }
+            else if (List.LargeImageList != null) { List.LargeImageList = null; ResetThumbs(); }
+            if (List.View != v) List.View = v;
+            List.ApplyImageLists();
+            if (old != viewMode) { lvCache = new ListViewItem[view.Count]; }
+            List.Invalidate();
+        }
+
+        // ---------- 미리 보기 그림 ----------
+        int ThumbSize { get { return Ui.S(96); } }
+
+        void ResetThumbs()
+        {
+            lock (thumbLock) { thumbGen++; thumbQueue.Clear(); thumbQueued.Clear(); }
+            if (thumbIdx.Count > 0)
             {
-                List.View = v;
-                List.ApplyImageLists();
-                List.Invalidate();
+                thumbIdx.Clear();
+                try { thumbs.Images.Clear(); } catch { }
+                lvCache = new ListViewItem[view.Count];
             }
+        }
+
+        int AddThumb(Bitmap b)
+        {
+            thumbs.Images.Add(b);
+            return thumbs.Images.Count - 1;
+        }
+
+        Bitmap Frame(Bitmap src, bool photo)
+        {
+            int s = ThumbSize;
+            Bitmap c = new Bitmap(s, s, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(c))
+            {
+                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                if (src != null)
+                {
+                    int pad = Ui.S(3);
+                    float k = Math.Min((float)(s - pad * 2) / src.Width, (float)(s - pad * 2) / src.Height);
+                    if (!photo) k = Math.Min(k, Math.Max(1f, Ui.Scale * 1.5f));
+                    int w = Math.Max(1, (int)(src.Width * k)), h = Math.Max(1, (int)(src.Height * k));
+                    Rectangle r = new Rectangle((s - w) / 2, (s - h) / 2, w, h);
+                    g.DrawImage(src, r);
+                    if (photo && w > s / 3 && h > s / 3)
+                        using (Pen p = new Pen(Color.FromArgb(60, 0, 0, 0))) g.DrawRectangle(p, r.X, r.Y, r.Width - 1, r.Height - 1);
+                }
+            }
+            return c;
+        }
+
+        int ThumbImage(FileItem f)
+        {
+            int idx;
+            if (thumbIdx.TryGetValue(f.Path, out idx)) return idx;
+            EnqueueThumb(f.Path);
+            string key = f.IsDir ? "\\dir" : "\\ext" + (f.Ext ?? "").ToLowerInvariant();
+            if (!thumbIdx.TryGetValue(key, out idx))
+            {
+                Bitmap ic = f.IsDrive ? Shell.FileIcon(f.Path, true) : Shell.TypeIcon(f.Ext, f.IsDir, true);
+                using (Bitmap fr = Frame(ic, false)) idx = AddThumb(fr);
+                if (ic != null) ic.Dispose();
+                thumbIdx[key] = idx;
+            }
+            return idx;
+        }
+
+        void EnqueueThumb(string p)
+        {
+            lock (thumbLock)
+            {
+                if (!thumbQueued.Add(p)) return;
+                thumbQueue.Push(p);
+                if (thumbThread != null) return;
+                thumbThread = new Thread(ThumbWorker);
+                thumbThread.IsBackground = true;
+                thumbThread.SetApartmentState(ApartmentState.STA);
+                thumbThread.Start();
+            }
+        }
+
+        void ThumbWorker()
+        {
+            while (true)
+            {
+                string p; int gen;
+                lock (thumbLock)
+                {
+                    if (thumbQueue.Count == 0) { thumbThread = null; return; }
+                    p = thumbQueue.Pop();
+                    gen = thumbGen;
+                }
+                Bitmap b = null;
+                try { b = Shell.Thumbnail(p, ThumbSize, false); } catch { }
+                if (b == null) continue;
+                Bitmap fr = Frame(b, b.Width > Ui.S(64) || b.Height > Ui.S(64));
+                b.Dispose();
+                string path0 = p;
+                Program.Post(delegate
+                {
+                    if (gen != thumbGen || viewMode != 3 || IsDisposed) { fr.Dispose(); return; }
+                    if (thumbs.Images.Count > 4000) { fr.Dispose(); return; }
+                    int idx = AddThumb(fr);
+                    fr.Dispose();
+                    thumbIdx[path0] = idx;
+                    int vi;
+                    if (viewIndex.TryGetValue(path0, out vi) && vi < lvCache.Length)
+                    {
+                        lvCache[vi] = null;
+                        try { List.RedrawItems(vi, vi, true); } catch { }
+                    }
+                });
+            }
+        }
+
+        // ---------- 폴더 트리 ----------
+        public bool TreeOn { get { return treeOn; } }
+
+        public void SetTree(bool on)
+        {
+            treeOn = on;
+            if (on && tree == null)
+            {
+                tree = new FolderTree();
+                tree.Dock = DockStyle.Fill;
+                tree.FolderPicked += delegate (string p) { if (!string.Equals(p, path, StringComparison.OrdinalIgnoreCase)) Navigate(p, true, null); };
+                treePanel.Controls.Add(tree);
+            }
+            if (on)
+            {
+                int w = Ui.S(treeWidth);
+                if (body.Width > Ui.S(300)) w = Math.Min(w, body.Width - Ui.S(200));
+                treePanel.Width = Math.Max(Ui.S(80), w);
+            }
+            treePanel.Visible = on;
+            treeSplitter.Visible = on;
+            if (on && path != null) tree.SyncTo(path);
+            UpdateNavButtons();
+            if (main != null) main.UpdateToolStates();
+        }
+
+        public void ToggleTree() { SetTree(!treeOn); }
+
+        // 창 크기가 정해지거나 바뀐 뒤 트리 폭을 기억한 값으로 (목록 자리는 남김)
+        void FitTree()
+        {
+            if (!treeOn || body.Width < Ui.S(300)) return;
+            int w = Math.Max(Ui.S(80), Math.Min(Ui.S(treeWidth), body.Width - Ui.S(200)));
+            if (Math.Abs(treePanel.Width - w) > 1) treePanel.Width = w;
+        }
+
+        public void RefreshTree()
+        {
+            if (tree != null) { tree.BuildRoots(); if (path != null) tree.SyncTo(path); }
         }
 
         bool applyingSplit;
@@ -1080,9 +1355,56 @@ namespace QuadPane
             if (dir == null || dir == PC) return;
             bool cut;
             string[] files = FileOps.GetClipboard(out cut);
-            if (files == null || files.Length == 0) return;
+            if (files == null || files.Length == 0) { PasteImage(dir); return; }
             if (cut) FileOps.Move(this, files, dir, delegate (bool ok) { if (ok) try { Clipboard.Clear(); } catch { } });
             else FileOps.Copy(this, files, dir, null);
+        }
+
+        // 캡처한 그림을 png 파일로 저장
+        bool PasteImage(string dir)
+        {
+            byte[] png = null;
+            try
+            {
+                if (Clipboard.ContainsData("PNG"))
+                {
+                    MemoryStream ms = Clipboard.GetData("PNG") as MemoryStream;
+                    if (ms != null)
+                    {
+                        byte[] b = ms.ToArray();
+                        if (b.Length > 8 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) png = b;
+                    }
+                }
+                if (png == null && Clipboard.ContainsImage())
+                {
+                    using (Image im = Clipboard.GetImage())
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        if (im != null) { im.Save(ms, System.Drawing.Imaging.ImageFormat.Png); png = ms.ToArray(); }
+                    }
+                }
+            }
+            catch (Exception ex) { Program.Log(ex); }
+            if (png == null) return false;
+            try
+            {
+                string name = FileOps.UniqueName(dir, "붙여넣은 그림 " + DateTime.Now.ToString("yyyyMMdd-HHmmss"), ".png");
+                File.WriteAllBytes(System.IO.Path.Combine(dir, name), png);
+                if (Same(dir, path)) { pendingSelect = name; pendingRename = true; Reload(true); }
+                FileOps.NotifyChanged(new string[] { dir });
+            }
+            catch (Exception ex) { Ui.Error(FindForm(), "그림을 저장하지 못했습니다.\n" + ex.Message); }
+            return true;
+        }
+
+        public void BatchRename()
+        {
+            if (!CanWrite) return;
+            List<FileItem> items = SelectedItems();
+            if (items.Count < 2) items = new List<FileItem>(view);
+            if (items.Count == 0) return;
+            using (RenameForm f = new RenameForm(path, items)) f.ShowDialog(FindForm());
+            Reload(true);
         }
 
         public void DeleteSel(bool permanent)
@@ -1183,7 +1505,7 @@ namespace QuadPane
             renameBox.Visible = false;
             if (List.Visible) FocusList();
             if (!apply || nn.Length == 0 || nn == it.Name) return;
-            if (nn.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) >= 0)
+            if (nn.IndexOfAny(FileOps.BadNameChars) >= 0)
             {
                 Ui.Error(FindForm(), "파일 이름에 다음 문자는 쓸 수 없습니다.\n\\ / : * ? \" < > |");
                 return;
@@ -1242,7 +1564,7 @@ namespace QuadPane
             else ShowBackgroundMenu(List.PointToScreen(new Point(Ui.S(20), Ui.S(30))));
         }
 
-        const int XNewTab = 1, XCopyPath = 2, XCopyTo = 100, XMoveTo = 200;
+        const int XNewTab = 1, XCopyPath = 2, XRename = 3, XCopyTo = 100, XMoveTo = 200, XApp = 300;
 
         void ShowItemMenu(Point screen)
         {
@@ -1251,6 +1573,8 @@ namespace QuadPane
             string[] paths = SelectedPaths();
             List<ShellMenu.Extra> extras = new List<ShellMenu.Extra>();
             if (sel.Count == 1 && sel[0].IsDir) extras.Add(new ShellMenu.Extra("새 탭에서 열기", XNewTab));
+            menuApps = ExtApps.For(paths);
+            for (int i = 0; i < menuApps.Count && i < 50; i++) extras.Add(new ShellMenu.Extra(ExtApps.MenuText(menuApps[i]), XApp + i));
             if (path != PC)
             {
                 List<KeyValuePair<int, string>> targets = main.OtherTargets(Pane);
@@ -1272,6 +1596,7 @@ namespace QuadPane
                 }
             }
             extras.Add(new ShellMenu.Extra("경로 복사", XCopyPath));
+            if (sel.Count > 1 && path != PC) extras.Add(new ShellMenu.Extra("이름 일괄 바꾸기... (Ctrl+M)", XRename));
             bool shift = (ModifierKeys & Keys.Shift) != 0;
             int r = ShellMenu.Show(List, paths, screen, extras, shift, BeginRename);
             if (r < 0) { ShowFallbackMenu(screen, sel); return; }
@@ -1282,6 +1607,8 @@ namespace QuadPane
         {
             if (r == XNewTab && sel.Count > 0) main.OpenNewTab(Pane, sel[0].Path, false);
             else if (r == XCopyPath) CopyPath();
+            else if (r == XRename) BatchRename();
+            else if (r >= XApp && r < XApp + 50 && r - XApp < menuApps.Count) ExtApps.Run(FindForm(), menuApps[r - XApp], SelectedPaths(), path, main.ShowApps);
             else if (r >= XMoveTo && r < XMoveTo + 4) CopyMoveTo(main.PanePath(r - XMoveTo), true);
             else if (r >= XCopyTo && r < XCopyTo + 4) CopyMoveTo(main.PanePath(r - XCopyTo), false);
         }
@@ -1292,6 +1619,12 @@ namespace QuadPane
             ContextMenuStrip m = new ContextMenuStrip();
             m.Items.Add("열기", null, delegate { OpenSelected(); });
             if (sel.Count == 1 && sel[0].IsDir) m.Items.Add("새 탭에서 열기", null, delegate { main.OpenNewTab(Pane, sel[0].Path, false); });
+            string[] selPaths = SelectedPaths();
+            foreach (ExternalApp a0 in ExtApps.For(selPaths))
+            {
+                ExternalApp a = a0;
+                m.Items.Add(ExtApps.MenuText(a), null, delegate { ExtApps.Run(FindForm(), a, selPaths, path, main.ShowApps); });
+            }
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add("잘라내기", null, delegate { CopySel(true); });
             m.Items.Add("복사", null, delegate { CopySel(false); });
@@ -1346,7 +1679,7 @@ namespace QuadPane
             {
                 m.Items.Add(new ToolStripSeparator());
                 ToolStripItem paste = m.Items.Add("붙여넣기", null, delegate { Paste(); });
-                paste.Enabled = FileOps.ClipboardHasFiles() && CanWrite;
+                paste.Enabled = FileOps.ClipboardCanPaste() && CanWrite;
                 m.Items.Add(new ToolStripSeparator());
                 ToolStripItem nf = m.Items.Add("새 폴더", null, delegate { NewFolder(); });
                 nf.Enabled = CanWrite;
@@ -1376,8 +1709,8 @@ namespace QuadPane
 
         void AddViewItems(ToolStripItemCollection items)
         {
-            string[] modes = { "자세히", "큰 아이콘", "목록" };
-            for (int i = 0; i < 3; i++)
+            string[] modes = { "자세히", "큰 아이콘", "목록", "미리 보기 그림 (썸네일)" };
+            for (int i = 0; i < 4; i++)
             {
                 int mode = i;
                 ToolStripMenuItem it = new ToolStripMenuItem(modes[i], null, delegate { SetViewMode(mode); });
@@ -1410,6 +1743,10 @@ namespace QuadPane
             pv.Checked = previewOn;
             pv.ShortcutKeyDisplayString = "Alt+P";
             items.Add(pv);
+            ToolStripMenuItem tv = new ToolStripMenuItem("폴더 트리", null, delegate { ToggleTree(); });
+            tv.Checked = treeOn;
+            tv.ShortcutKeyDisplayString = "Ctrl+Shift+E";
+            items.Add(tv);
         }
 
         void ShowViewMenu(Control c, Point at)
@@ -1525,10 +1862,43 @@ namespace QuadPane
             if (dropHi >= 0) List.SetItemStateBit(dropHi, Native.LVIS_DROPHILITED, true);
         }
 
+        static DragDropEffects VirtualEffect(DragEventArgs e)
+        {
+            if ((e.AllowedEffect & DragDropEffects.Copy) != 0) return DragDropEffects.Copy;
+            if ((e.AllowedEffect & DragDropEffects.Move) != 0) return DragDropEffects.Move;
+            return DragDropEffects.None;
+        }
+
+        void SaveVirtual(IDataObject data, string dir)
+        {
+            Cursor old = Cursor.Current;
+            Cursor.Current = Cursors.WaitCursor;
+            List<string> saved = null;
+            try { saved = VirtualDrop.Save(data, dir); }
+            catch (Exception ex) { Program.Log(ex); Ui.Error(FindForm(), "끌어 놓은 항목을 저장하지 못했습니다.\n" + ex.Message); }
+            finally { Cursor.Current = old; }
+            if (saved != null && saved.Count > 0)
+            {
+                if (Same(dir, path)) pendingSelect = System.IO.Path.GetFileName(saved[0]);
+                FileOps.NotifyChanged(new string[] { dir });
+            }
+        }
+
         void OnListDragOver(object sender, DragEventArgs e)
         {
             string[] files = DropFiles(e.Data);
-            if (files == null) { e.Effect = DragDropEffects.None; return; }
+            if (files == null)
+            {
+                if (VirtualDrop.Has(e.Data))
+                {
+                    int vhi;
+                    string vt = DropTarget(e, new string[0], out vhi);
+                    e.Effect = vt != null && vt != PC ? VirtualEffect(e) : DragDropEffects.None;
+                    SetDropHi(e.Effect != DragDropEffects.None ? vhi : -1);
+                }
+                else e.Effect = DragDropEffects.None;
+                return;
+            }
             int hi;
             string target = DropTarget(e, files, out hi);
             e.Effect = DropEffect(e, files, target);
@@ -1538,6 +1908,15 @@ namespace QuadPane
         void OnListDrop(object sender, DragEventArgs e)
         {
             string[] files = DropFiles(e.Data);
+            if (files == null && VirtualDrop.Has(e.Data))
+            {
+                int vhi;
+                string vt = DropTarget(e, new string[0], out vhi);
+                SetDropHi(-1);
+                if (vt != null && vt != PC) { SaveVirtual(e.Data, vt); e.Effect = DragDropEffects.Copy; }
+                else e.Effect = DragDropEffects.None;
+                return;
+            }
             int hi;
             string target = files == null ? null : DropTarget(e, files, out hi);
             SetDropHi(-1);
@@ -1558,6 +1937,7 @@ namespace QuadPane
         public void TabDragOver(DragEventArgs e)
         {
             string[] files = DropFiles(e.Data);
+            if (files == null && VirtualDrop.Has(e.Data)) { e.Effect = CanWrite ? VirtualEffect(e) : DragDropEffects.None; return; }
             e.Effect = CanWrite ? DropEffect(e, files, path) : DragDropEffects.None;
         }
 
@@ -1565,6 +1945,7 @@ namespace QuadPane
         {
             string[] files = DropFiles(e.Data);
             if (!CanWrite) { e.Effect = DragDropEffects.None; return; }
+            if (files == null && VirtualDrop.Has(e.Data)) { SaveVirtual(e.Data, path); e.Effect = DragDropEffects.Copy; return; }
             DragDropEffects eff = DropEffect(e, files, path);
             DoDrop(files, path, eff);
             e.Effect = eff == DragDropEffects.Move ? DragDropEffects.None : eff;
@@ -1575,6 +1956,8 @@ namespace QuadPane
             if (disposing)
             {
                 DisposeWatcher();
+                lock (thumbLock) { thumbGen++; thumbQueue.Clear(); }
+                thumbs.Dispose();
                 refreshTimer.Dispose(); previewTimer.Dispose(); filterTimer.Dispose(); refocusTimer.Dispose();
                 loadGen++;
             }

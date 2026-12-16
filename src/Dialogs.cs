@@ -30,103 +30,11 @@ namespace QuadPane
         }
     }
 
-    // 즐겨찾기 정리: 순서 바꾸기·이름 바꾸기·삭제
-    class FavoritesDialog : Form
-    {
-        readonly ListView list;
-
-        public FavoritesDialog()
-        {
-            Text = "즐겨찾기 정리";
-            Font = Ui.Font;
-            AutoScaleMode = AutoScaleMode.None;
-            StartPosition = FormStartPosition.CenterParent;
-            ShowInTaskbar = false;
-            MinimizeBox = false;
-            ClientSize = new Size(Ui.S(640), Ui.S(380));
-            MinimumSize = new Size(Ui.S(480), Ui.S(300));
-
-            list = new ListView();
-            list.View = View.Details;
-            list.FullRowSelect = true;
-            list.HideSelection = false;
-            list.MultiSelect = false;
-            list.Columns.Add("이름", Ui.S(170));
-            list.Columns.Add("경로", Ui.S(330));
-            list.Dock = DockStyle.Fill;
-
-            FlowLayoutPanel side = new FlowLayoutPanel();
-            side.Dock = DockStyle.Right;
-            side.Width = Ui.S(118);
-            side.FlowDirection = FlowDirection.TopDown;
-            side.Padding = new Padding(Ui.S(8));
-            Button up = Btn("위로", delegate { MoveItem(-1); });
-            Button down = Btn("아래로", delegate { MoveItem(1); });
-            Button ren = Btn("이름 바꾸기", delegate { Rename(); });
-            Button del = Btn("삭제", delegate { Delete(); });
-            Button close = Btn("닫기", delegate { Close(); });
-            close.Margin = new Padding(0, Ui.S(24), 0, 0);
-            side.Controls.AddRange(new Control[] { up, down, ren, del, close });
-            CancelButton = close;
-
-            Controls.Add(list);
-            Controls.Add(side);
-            Fill(0);
-            list.DoubleClick += delegate { Rename(); };
-        }
-
-        Button Btn(string t, EventHandler h)
-        {
-            Button b = new Button();
-            b.Text = t;
-            b.Size = new Size(Ui.S(100), Ui.S(30));
-            b.Click += h;
-            return b;
-        }
-
-        void Fill(int select)
-        {
-            list.Items.Clear();
-            foreach (Favorite f in AppSettings.Favorites) list.Items.Add(new ListViewItem(new string[] { f.Name, f.Path }));
-            if (select >= 0 && select < list.Items.Count) { list.Items[select].Selected = true; list.Items[select].Focused = true; }
-        }
-
-        int Sel { get { return list.SelectedIndices.Count > 0 ? list.SelectedIndices[0] : -1; } }
-
-        void MoveItem(int d)
-        {
-            int i = Sel, j = i + d;
-            if (i < 0 || j < 0 || j >= AppSettings.Favorites.Count) return;
-            Favorite f = AppSettings.Favorites[i];
-            AppSettings.Favorites.RemoveAt(i);
-            AppSettings.Favorites.Insert(j, f);
-            Fill(j);
-            list.Focus();
-        }
-
-        void Rename()
-        {
-            int i = Sel;
-            if (i < 0) return;
-            string n = InputBox.Show(this, "이름 바꾸기", "표시할 이름:", AppSettings.Favorites[i].Name);
-            if (n == null || n.Trim().Length == 0) return;
-            AppSettings.Favorites[i].Name = n.Trim();
-            Fill(i);
-        }
-
-        void Delete()
-        {
-            int i = Sel;
-            if (i < 0) return;
-            AppSettings.Favorites.RemoveAt(i);
-            Fill(Math.Min(i, AppSettings.Favorites.Count - 1));
-        }
-    }
-
     class SettingsDialog : Form
     {
         readonly CheckBox cRestore, cHidden, cSystem, cHandlers, cNewSame, cLink;
-        readonly NumericUpDown nDelay;
+        readonly NumericUpDown nDelay, nDepth;
+        readonly TextBox tRoots;
 
         public SettingsDialog()
         {
@@ -137,7 +45,7 @@ namespace QuadPane
             MinimizeBox = MaximizeBox = false;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(Ui.S(470), Ui.S(330));
+            ClientSize = new Size(Ui.S(520), Ui.S(500));
 
             int y = Ui.S(16);
             cRestore = Check("시작할 때 지난번 탭과 창 배치 그대로 열기", AppSettings.RestoreTabs, ref y);
@@ -156,9 +64,33 @@ namespace QuadPane
             nDelay.Value = Math.Max(50, Math.Min(3000, AppSettings.PreviewDelay));
             nDelay.SetBounds(Ui.S(354), y, Ui.S(90), Ui.S(24));
             Controls.Add(ld); Controls.Add(nDelay);
+            y += Ui.S(40);
+            Label lr = new Label();
+            lr.Text = "사건 폴더 기준 위치 (한 줄에 하나) — 주소줄에 사건번호·폴더 이름 일부를 넣으면 여기서 찾습니다";
+            lr.SetBounds(Ui.S(18), y, Ui.S(490), Ui.S(22));
+            Controls.Add(lr);
+            y += Ui.S(24);
+            tRoots = new TextBox();
+            tRoots.Multiline = true; tRoots.ScrollBars = ScrollBars.Vertical; tRoots.AcceptsReturn = true;
+            tRoots.Text = string.Join("\r\n", AppSettings.CaseRoots.ToArray());
+            tRoots.SetBounds(Ui.S(18), y, Ui.S(390), Ui.S(84));
+            Controls.Add(tRoots);
+            Button add = new Button(); add.Text = "폴더 추가..."; add.SetBounds(Ui.S(414), y, Ui.S(90), Ui.S(28));
+            add.Click += delegate
+            {
+                string p = F.PickFolder(this, null);
+                if (p == null) return;
+                tRoots.Text = (tRoots.Text.TrimEnd() + "\r\n" + p).Trim();
+            };
+            Controls.Add(add);
+            y += Ui.S(92);
+            Label ldp = new Label(); ldp.Text = "찾을 하위 폴더 깊이 (기준 위치 아래 몇 단계까지):"; ldp.SetBounds(Ui.S(18), y + Ui.S(3), Ui.S(330), Ui.S(22));
+            nDepth = new NumericUpDown(); nDepth.Minimum = 1; nDepth.Maximum = 6; nDepth.Value = Math.Max(1, Math.Min(6, AppSettings.CaseDepth));
+            nDepth.SetBounds(Ui.S(354), y, Ui.S(60), Ui.S(24));
+            Controls.Add(ldp); Controls.Add(nDepth);
 
-            Button ok = new Button(); ok.Text = "확인"; ok.DialogResult = DialogResult.OK; ok.SetBounds(Ui.S(282), Ui.S(286), Ui.S(84), Ui.S(30));
-            Button cancel = new Button(); cancel.Text = "취소"; cancel.DialogResult = DialogResult.Cancel; cancel.SetBounds(Ui.S(372), Ui.S(286), Ui.S(84), Ui.S(30));
+            Button ok = new Button(); ok.Text = "확인"; ok.DialogResult = DialogResult.OK; ok.SetBounds(Ui.S(330), Ui.S(456), Ui.S(84), Ui.S(30));
+            Button cancel = new Button(); cancel.Text = "취소"; cancel.DialogResult = DialogResult.Cancel; cancel.SetBounds(Ui.S(420), Ui.S(456), Ui.S(84), Ui.S(30));
             Controls.Add(ok); Controls.Add(cancel);
             AcceptButton = ok; CancelButton = cancel;
             ok.Click += delegate
@@ -170,6 +102,13 @@ namespace QuadPane
                 AppSettings.ShowSystem = cSystem.Checked;
                 AppSettings.UseHandlers = cHandlers.Checked;
                 AppSettings.PreviewDelay = (int)nDelay.Value;
+                AppSettings.CaseDepth = (int)nDepth.Value;
+                AppSettings.CaseRoots.Clear();
+                foreach (string line in tRoots.Lines)
+                {
+                    string r = line.Trim().Trim('"');
+                    if (r.Length > 0 && !AppSettings.CaseRoots.Contains(r)) AppSettings.CaseRoots.Add(r);
+                }
             };
         }
 
