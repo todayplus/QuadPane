@@ -1,0 +1,1584 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.Specialized;
+using System.Drawing;
+using System.IO;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace QuadPane
+{
+    class FileItem
+    {
+        public string Name, Path, Ext, Type, DriveFormat;
+        public bool IsDir, IsDrive, Hidden;
+        public long Size = -1, Free = -1, Total = -1;
+        public DateTime Modified;
+        public int Icon = -2;
+    }
+
+    // 시스템 아이콘을 쓰는 가상 목록
+    class FileListView : ListView
+    {
+        public FileListView()
+        {
+            DoubleBuffered = true;
+            VirtualMode = true;
+            View = View.Details;
+            FullRowSelect = true;
+            HideSelection = false;
+            MultiSelect = true;
+            AllowDrop = true;
+            BorderStyle = BorderStyle.None;
+            HeaderStyle = ColumnHeaderStyle.Clickable;
+            AllowColumnReorder = true;
+            LabelEdit = false;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.Style |= 0x40;   // LVS_SHAREIMAGELISTS: 시스템 아이콘 목록을 지우지 않음
+                return cp;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ApplyImageLists();
+            Native.ExplorerTheme(Handle);
+        }
+
+        public void ApplyImageLists()
+        {
+            if (!Native.IsWindows || !IsHandleCreated) return;
+            try
+            {
+                Native.SendMessage(Handle, Native.LVM_SETIMAGELIST, (IntPtr)Native.LVSIL_SMALL, Shell.SmallImageList);
+                Native.SendMessage(Handle, Native.LVM_SETIMAGELIST, (IntPtr)Native.LVSIL_NORMAL, Shell.LargeImageList);
+            }
+            catch { }
+        }
+
+        public void SetItemStateBit(int index, uint bit, bool on)
+        {
+            if (!Native.IsWindows || !IsHandleCreated) return;
+            try
+            {
+                Native.LVITEM it = new Native.LVITEM();
+                it.mask = Native.LVIF_STATE;
+                it.stateMask = bit;
+                it.state = on ? bit : 0;
+                Native.SendMessage(Handle, Native.LVM_SETITEMSTATE, (IntPtr)index, ref it);
+            }
+            catch { }
+        }
+
+        public void SetSortArrow(int col, bool asc)
+        {
+            if (!Native.IsWindows || !IsHandleCreated) return;
+            try
+            {
+                IntPtr hdr = Native.SendMessage(Handle, Native.LVM_GETHEADER, IntPtr.Zero, IntPtr.Zero);
+                for (int i = 0; i < Columns.Count; i++)
+                {
+                    Native.HDITEM h = new Native.HDITEM();
+                    h.mask = Native.HDI_FORMAT;
+                    Native.SendMessage(hdr, Native.HDM_GETITEMW, (IntPtr)i, ref h);
+                    h.fmt &= ~(Native.HDF_SORTUP | Native.HDF_SORTDOWN);
+                    if (i == col) h.fmt |= asc ? Native.HDF_SORTUP : Native.HDF_SORTDOWN;
+                    Native.SendMessage(hdr, Native.HDM_SETITEMW, (IntPtr)i, ref h);
+                }
+            }
+            catch { }
+        }
+    }
+
+    // 탭 하나의 내용: 주소줄 + 파일 목록 + 미리보기 + 상태줄
+    class FolderView : UserControl
+    {
+        public const string PC = "::PC";
+
+        readonly MainForm main;
+        public PaneControl Pane;
+        string path;
+        readonly List<string> back = new List<string>(), fwd = new List<string>();
+        List<FileItem> all = new List<FileItem>(), view = new List<FileItem>();
+        ListViewItem[] lvCache = new ListViewItem[0];
+        int sortCol; bool sortAsc = true; int viewMode;
+        string filter = "";
+        bool previewOn = true; double previewRatio = 0.42;
+        FileSystemWatcher watcher;
+        bool dirty, loading;
+        readonly System.Windows.Forms.Timer refreshTimer, previewTimer, filterTimer, refocusTimer;
+        string pendingSelect; bool pendingRename;
+        int loadGen;
+        string loadError;
+        long freeSpace = -1;
+        DateTime lastListUse;
+        bool suppressFilter;
+
+        readonly Panel nav, status;
+        readonly IconButton bBack, bFwd, bUp, bRefresh, bFav, bView, bPreview;
+        readonly ComboBox addr;
+        readonly TextBox filterBox;
+        readonly SplitContainer split;
+        public readonly FileListView List;
+        public readonly PreviewPane Preview;
+        readonly Label stLeft, stRight;
+        TextBox renameBox; FileItem renameItem;
+        int dropHi = -1;
+
+        public event EventHandler PathChanged;
+
+        public string Path { get { return path; } }
+        public bool PreviewOn { get { return previewOn; } }
+
+        public string DisplayPath { get { return path == null ? "" : path == PC ? "내 PC" : path; } }
+
+        public string Title
+        {
+            get
+            {
+                if (path == null) return "…";
+                if (path == PC) return "내 PC";
+                string n = System.IO.Path.GetFileName(path.TrimEnd('\\'));
+                return string.IsNullOrEmpty(n) ? path : n;
+            }
+        }
+
+        public FolderView(MainForm m)
+        {
+            main = m;
+            BackColor = Color.White;
+
+            // ---------- 주소줄 ----------
+            nav = new Panel();
+            nav.Dock = DockStyle.Top;
+            nav.Height = Ui.S(34);
+            nav.BackColor = Ui.NavBack;
+            bBack = new IconButton(Ui.G("", "←"), "뒤로 (Alt+←)");
+            bFwd = new IconButton(Ui.G("", "→"), "앞으로 (Alt+→)");
+            bUp = new IconButton(Ui.G("", "↑"), "상위 폴더 (Backspace, Alt+↑)");
+            bRefresh = new IconButton(Ui.G("", "⟳"), "새로 고침 (F5)");
+            bFav = new IconButton(Ui.G("", "★"), "즐겨찾기 · 빠른 이동");
+            bView = new IconButton(Ui.G("", "≡"), "보기 방식 · 정렬");
+            bPreview = new IconButton(Ui.G("", "미리"), "미리보기 창 켜기/끄기 (Alt+P)");
+            addr = new ComboBox();
+            addr.DropDownStyle = ComboBoxStyle.DropDown;
+            addr.Font = Ui.Font;
+            addr.MaxDropDownItems = 20;
+            try
+            {
+                addr.AutoCompleteMode = AutoCompleteMode.SuggestAppend;
+                addr.AutoCompleteSource = AutoCompleteSource.FileSystemDirectories;
+            }
+            catch { }
+            filterBox = new TextBox();
+            filterBox.Font = Ui.Font;
+            nav.Controls.AddRange(new Control[] { bBack, bFwd, bUp, bRefresh, addr, filterBox, bFav, bView, bPreview });
+            nav.Resize += delegate { LayoutNav(); };
+            nav.Paint += delegate (object s, PaintEventArgs e) { using (Pen p = new Pen(Ui.Line)) e.Graphics.DrawLine(p, 0, nav.Height - 1, nav.Width, nav.Height - 1); };
+
+            bBack.Click += delegate { GoBack(); FocusList(); };
+            bFwd.Click += delegate { GoForward(); FocusList(); };
+            bUp.Click += delegate { GoUp(); FocusList(); };
+            bRefresh.Click += delegate { Reload(true); };
+            bPreview.Click += delegate { TogglePreview(); };
+            bFav.Click += delegate { ShowFavMenu(); };
+            bView.Click += delegate { ShowViewMenu(bView, new Point(0, bView.Height)); };
+            addr.KeyDown += AddrKeyDown;
+            addr.DropDown += delegate { FillAddrDrop(); };
+            addr.SelectionChangeCommitted += delegate
+            {
+                AddrItem it = addr.SelectedItem as AddrItem;
+                if (it != null) BeginInvoke((MethodInvoker)delegate { Navigate(it.Path, true, null); FocusList(); });
+            };
+            filterBox.TextChanged += delegate { if (!suppressFilter) { filterTimer.Stop(); filterTimer.Start(); } };
+            filterBox.KeyDown += delegate (object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape) { filterBox.Text = ""; FocusList(); e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Down) { ApplyFilterNow(); FocusList(); e.SuppressKeyPress = true; }
+            };
+
+            // ---------- 상태줄 ----------
+            status = new Panel();
+            status.Dock = DockStyle.Bottom;
+            status.Height = Ui.S(22);
+            status.BackColor = Ui.NavBack;
+            status.Padding = new Padding(Ui.S(6), 0, Ui.S(6), 0);
+            stLeft = new Label(); stLeft.Dock = DockStyle.Fill; stLeft.TextAlign = ContentAlignment.MiddleLeft; stLeft.ForeColor = Ui.SubText; stLeft.AutoEllipsis = true;
+            stRight = new Label(); stRight.Dock = DockStyle.Right; stRight.AutoSize = false; stRight.Width = Ui.S(150); stRight.TextAlign = ContentAlignment.MiddleRight; stRight.ForeColor = Ui.SubText;
+            status.Controls.Add(stLeft);
+            status.Controls.Add(stRight);
+            status.Paint += delegate (object s, PaintEventArgs e) { using (Pen p = new Pen(Ui.Line)) e.Graphics.DrawLine(p, 0, 0, status.Width, 0); };
+
+            // ---------- 목록 + 미리보기 ----------
+            split = new SplitContainer();
+            split.Size = new Size(1000, 600);
+            split.Orientation = Orientation.Vertical;
+            split.SplitterWidth = Math.Max(4, Ui.S(5));
+            split.Panel1MinSize = Ui.S(120);
+            split.Panel2MinSize = Ui.S(120);
+            split.SplitterDistance = 580;
+            split.Dock = DockStyle.Fill;
+            split.BackColor = Ui.Line;
+            split.Panel1.BackColor = Color.White;
+            split.Panel2.BackColor = Color.White;
+            split.TabStop = false;
+            split.SplitterMoved += delegate
+            {
+                if (previewOn && !split.Panel2Collapsed && split.Width > Ui.S(300))
+                    previewRatio = Math.Max(0.1, Math.Min(0.85, 1.0 - (double)split.SplitterDistance / split.Width));
+            };
+            split.Resize += delegate { if (previewOn && !applyingSplit) ApplyPreviewSplit(); };
+
+            List = new FileListView();
+            List.Dock = DockStyle.Fill;
+            List.Font = Ui.Font;
+            List.Columns.Add("이름", Ui.S(250));
+            List.Columns.Add("수정한 날짜", Ui.S(132));
+            List.Columns.Add("유형", Ui.S(110));
+            ColumnHeader size = List.Columns.Add("크기", Ui.S(86));
+            size.TextAlign = HorizontalAlignment.Right;
+            split.Panel1.Controls.Add(List);
+
+            Preview = new PreviewPane();
+            Preview.Dock = DockStyle.Fill;
+            Preview.HandlerLoaded += delegate { Refocus(); refocusTimer.Stop(); refocusTimer.Start(); };
+            split.Panel2.Controls.Add(Preview);
+
+            Controls.Add(split);
+            Controls.Add(status);
+            Controls.Add(nav);
+
+            List.RetrieveVirtualItem += OnRetrieve;
+            List.SearchForVirtualItem += OnSearch;
+            List.ColumnClick += delegate (object s, ColumnClickEventArgs e) { SortBy(e.Column); };
+            List.SelectedIndexChanged += delegate { OnSelChanged(); };
+            List.VirtualItemsSelectionRangeChanged += delegate { OnSelChanged(); };
+            List.MouseDoubleClick += OnListDoubleClick;
+            List.MouseUp += OnListMouseUp;
+            List.MouseDown += delegate { lastListUse = DateTime.Now; CommitRename(true); };
+            List.KeyDown += delegate { lastListUse = DateTime.Now; };
+            List.MouseWheel += delegate { CommitRename(true); };
+            List.ItemDrag += OnItemDrag;
+            List.DragEnter += OnListDragOver;
+            List.DragOver += OnListDragOver;
+            List.DragLeave += delegate { SetDropHi(-1); };
+            List.DragDrop += OnListDrop;
+
+            refreshTimer = new System.Windows.Forms.Timer(); refreshTimer.Interval = 450;
+            refreshTimer.Tick += delegate { refreshTimer.Stop(); if (dirty && Visible && !loading) Reload(true); };
+            previewTimer = new System.Windows.Forms.Timer(); previewTimer.Interval = Math.Max(50, AppSettings.PreviewDelay);
+            previewTimer.Tick += delegate { previewTimer.Stop(); UpdateStatus(); UpdatePreview(false); };
+            filterTimer = new System.Windows.Forms.Timer(); filterTimer.Interval = 180;
+            filterTimer.Tick += delegate { filterTimer.Stop(); ApplyFilterNow(); };
+            refocusTimer = new System.Windows.Forms.Timer(); refocusTimer.Interval = 400;
+            refocusTimer.Tick += delegate { refocusTimer.Stop(); Refocus(); };
+
+            LayoutNav();
+            UpdateNavButtons();
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Native.SetCue(filterBox, "필터 (예: *.pdf)");
+        }
+
+        void LayoutNav()
+        {
+            int h = nav.Height - 1, bw = bBack.Width, bh = bBack.Height;
+            int y = (h - bh) / 2, x = Ui.S(3);
+            foreach (IconButton b in new IconButton[] { bBack, bFwd, bUp, bRefresh }) { b.Location = new Point(x, y); x += bw; }
+            int right = nav.Width - Ui.S(3);
+            foreach (IconButton b in new IconButton[] { bPreview, bView, bFav }) { right -= bw; b.Location = new Point(right, y); }
+            int fw = nav.Width > Ui.S(560) ? Ui.S(140) : nav.Width > Ui.S(420) ? Ui.S(96) : 0;
+            filterBox.Visible = fw > 0;
+            if (fw > 0)
+            {
+                right -= fw + Ui.S(4);
+                filterBox.SetBounds(right, (h - filterBox.Height) / 2, fw, filterBox.Height);
+            }
+            int aw = Math.Max(Ui.S(60), right - Ui.S(4) - (x + Ui.S(4)));
+            addr.SetBounds(x + Ui.S(4), (h - addr.Height) / 2, aw, addr.Height);
+        }
+
+        // ---------- 상태 저장·복원 ----------
+        public TabState GetState()
+        {
+            TabState t = new TabState();
+            t.Path = path ?? PC;
+            t.Preview = previewOn;
+            t.PreviewRatio = previewRatio;
+            t.SortCol = sortCol;
+            t.SortAsc = sortAsc;
+            t.ViewMode = viewMode;
+            t.ColWidths = new int[List.Columns.Count];
+            for (int i = 0; i < List.Columns.Count; i++) t.ColWidths[i] = List.Columns[i].Width;
+            return t;
+        }
+
+        public void ApplyState(TabState t)
+        {
+            if (t == null) t = new TabState();
+            sortCol = Math.Max(0, Math.Min(3, t.SortCol));
+            sortAsc = t.SortAsc;
+            previewOn = t.Preview;
+            previewRatio = t.PreviewRatio;
+            if (t.ColWidths != null)
+                for (int i = 0; i < t.ColWidths.Length && i < List.Columns.Count; i++)
+                    if (t.ColWidths[i] > 10) List.Columns[i].Width = t.ColWidths[i];
+            SetViewMode(t.ViewMode);
+            ApplyPreviewSplit();
+            string p = t.Path;
+            if (string.IsNullOrEmpty(p)) p = PC;
+            Navigate(p, false, null);
+        }
+
+        // ---------- 이동 ----------
+        public static string Normalize(string p)
+        {
+            if (p == null) return null;
+            p = p.Trim().Trim('"').Trim();
+            if (p.Length == 0) return null;
+            if (p == PC || p == "내 PC" || p == "내 컴퓨터" || string.Equals(p, "This PC", StringComparison.OrdinalIgnoreCase)) return PC;
+            p = Environment.ExpandEnvironmentVariables(p);
+            if (p.StartsWith("shell:", StringComparison.OrdinalIgnoreCase))
+            {
+                string k = p.Substring(6).ToLowerInvariant();
+                if (k == "desktop") p = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                else if (k == "downloads") p = Shell.Downloads;
+                else if (k == "personal" || k == "documents") p = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                else if (k == "my pictures" || k == "pictures") p = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+                else if (k == "mycomputerfolder") return PC;
+                else return null;
+            }
+            if (p.StartsWith("file:", StringComparison.OrdinalIgnoreCase)) { try { p = new Uri(p).LocalPath; } catch { return null; } }
+            if (p.Length == 2 && p[1] == ':') p += "\\";
+            try { p = System.IO.Path.GetFullPath(p); } catch { return null; }
+            if (p.Length > 3 && p.EndsWith("\\") && !p.StartsWith("\\\\")) p = p.TrimEnd('\\');
+            return p;
+        }
+
+        static bool Same(string a, string b) { return string.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
+
+        public void Navigate(string target, bool addHistory, string select)
+        {
+            string np = Normalize(target);
+            if (np == null) { Ui.Error(FindForm(), "경로를 찾을 수 없습니다.\n" + target); UpdateAddress(true); return; }
+            if (np != PC && !Directory.Exists(np))
+            {
+                if (File.Exists(np))
+                {
+                    select = System.IO.Path.GetFileName(np);
+                    np = System.IO.Path.GetDirectoryName(np);
+                }
+                else if (path == null)
+                {
+                    np = PC;   // 저장된 폴더가 사라졌으면 내 PC로
+                }
+                else
+                {
+                    Ui.Error(FindForm(), "폴더를 찾을 수 없습니다.\n" + np);
+                    UpdateAddress(true);
+                    return;
+                }
+            }
+            if (path != null && !Same(path, np))
+            {
+                if (addHistory)
+                {
+                    back.Add(path);
+                    if (back.Count > 60) back.RemoveAt(0);
+                    fwd.Clear();
+                }
+            }
+            CommitRename(false);
+            pendingSelect = select;
+            StartLoad(np);
+        }
+
+        public void GoBack()
+        {
+            if (back.Count == 0) return;
+            string p = back[back.Count - 1];
+            back.RemoveAt(back.Count - 1);
+            if (path != null) fwd.Add(path);
+            string parent = (path != null && path != PC) ? System.IO.Path.GetDirectoryName(path) : null;
+            pendingSelect = (parent != null && Same(parent.TrimEnd('\\'), p.TrimEnd('\\'))) ? System.IO.Path.GetFileName(path) : null;
+            StartLoad(p);
+        }
+
+        public void GoForward()
+        {
+            if (fwd.Count == 0) return;
+            string p = fwd[fwd.Count - 1];
+            fwd.RemoveAt(fwd.Count - 1);
+            if (path != null) back.Add(path);
+            pendingSelect = null;
+            StartLoad(p);
+        }
+
+        public void GoUp()
+        {
+            if (path == null || path == PC) return;
+            DirectoryInfo parent = null;
+            try { parent = Directory.GetParent(path); } catch { }
+            if (parent == null) Navigate(PC, true, path);
+            else Navigate(parent.FullName, true, System.IO.Path.GetFileName(path.TrimEnd('\\')));
+        }
+
+        public void Reload(bool keepSel)
+        {
+            if (path == null) return;
+            StartLoad(path);
+        }
+
+        public void MarkDirty()
+        {
+            if (IsDisposed) return;
+            dirty = true;
+            if (Visible && !loading && !refreshTimer.Enabled) refreshTimer.Start();
+        }
+
+        void StartLoad(string np)
+        {
+            int gen = ++loadGen;
+            loading = true;
+            if (!Same(np, path)) stLeft.Text = "불러오는 중...";
+            bool showHidden = AppSettings.ShowHidden, showSystem = AppSettings.ShowSystem;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<FileItem> items = null; string err = null; long free = -1;
+                try { items = np == PC ? EnumPC() : EnumDir(np, showHidden, showSystem); }
+                catch (UnauthorizedAccessException) { err = "이 폴더를 열 권한이 없습니다."; }
+                catch (Exception ex) { err = ex.Message; }
+                try
+                {
+                    if (np != PC && np.Length >= 2 && np[1] == ':')
+                    {
+                        DriveInfo di = new DriveInfo(np.Substring(0, 1));
+                        if (di.IsReady) free = di.AvailableFreeSpace;
+                    }
+                }
+                catch { }
+                Program.Post(delegate { if (gen == loadGen && !IsDisposed) ApplyLoad(np, items, err, free); });
+            });
+        }
+
+        static List<FileItem> EnumDir(string p, bool showHidden, bool showSystem)
+        {
+            List<FileItem> list = new List<FileItem>();
+            DirectoryInfo di = new DirectoryInfo(p);
+            if (!di.Exists) throw new DirectoryNotFoundException("폴더가 없습니다: " + p);
+            foreach (FileSystemInfo fi in di.EnumerateFileSystemInfos())
+            {
+                FileAttributes a;
+                try { a = fi.Attributes; } catch { continue; }
+                bool hidden = (a & FileAttributes.Hidden) != 0, system = (a & FileAttributes.System) != 0;
+                if (hidden && system && !showSystem) continue;
+                if (hidden && !showHidden) continue;
+                FileItem it = new FileItem();
+                it.Name = fi.Name;
+                it.Path = fi.FullName;
+                it.IsDir = (a & FileAttributes.Directory) != 0;
+                it.Hidden = hidden;
+                try { it.Modified = fi.LastWriteTime; } catch { }
+                if (it.IsDir) it.Ext = "";
+                else
+                {
+                    it.Ext = System.IO.Path.GetExtension(fi.Name);
+                    try { it.Size = ((FileInfo)fi).Length; } catch { }
+                }
+                list.Add(it);
+            }
+            return list;
+        }
+
+        static List<FileItem> EnumPC()
+        {
+            List<FileItem> list = new List<FileItem>();
+            string[][] special = {
+                new string[] { "바탕 화면", Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory) },
+                new string[] { "다운로드", Shell.Downloads },
+                new string[] { "문서", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments) },
+                new string[] { "사진", Environment.GetFolderPath(Environment.SpecialFolder.MyPictures) },
+                new string[] { "음악", Environment.GetFolderPath(Environment.SpecialFolder.MyMusic) },
+                new string[] { "동영상", Environment.GetFolderPath(Environment.SpecialFolder.MyVideos) },
+            };
+            foreach (string[] s in special)
+            {
+                if (string.IsNullOrEmpty(s[1]) || !Directory.Exists(s[1])) continue;
+                FileItem it = new FileItem();
+                it.Name = s[0]; it.Path = s[1]; it.IsDir = true; it.Ext = ""; it.Type = "폴더";
+                list.Add(it);
+            }
+            foreach (DriveInfo d in DriveInfo.GetDrives())
+            {
+                FileItem it = new FileItem();
+                it.IsDrive = true; it.IsDir = true; it.Path = d.Name; it.Ext = "";
+                switch (d.DriveType)
+                {
+                    case DriveType.Fixed: it.Type = "로컬 디스크"; break;
+                    case DriveType.Removable: it.Type = "이동식 디스크"; break;
+                    case DriveType.Network: it.Type = "네트워크 드라이브"; break;
+                    case DriveType.CDRom: it.Type = "CD/DVD 드라이브"; break;
+                    case DriveType.Ram: it.Type = "RAM 디스크"; break;
+                    default: it.Type = "드라이브"; break;
+                }
+                try
+                {
+                    if (d.IsReady)
+                    {
+                        it.Free = d.AvailableFreeSpace; it.Total = d.TotalSize; it.DriveFormat = d.DriveFormat;
+                    }
+                }
+                catch { }
+                string dn = null;
+                try { dn = Shell.DisplayName(d.Name); } catch { }
+                if (string.IsNullOrEmpty(dn) || dn == d.Name) dn = it.Type + " (" + d.Name.TrimEnd('\\') + ")";
+                it.Name = dn;
+                list.Add(it);
+            }
+            return list;
+        }
+
+        void ApplyLoad(string np, List<FileItem> items, string err, long free)
+        {
+            loading = false;
+            bool samePath = Same(np, path);
+            HashSet<string> sel = null; string focusPath = null; int top = -1;
+            if (samePath)
+            {
+                sel = new HashSet<string>(SelectedPaths(), StringComparer.OrdinalIgnoreCase);
+                FileItem f = FocusedAny();
+                if (f != null) focusPath = f.Path;
+                top = TopIndex();
+            }
+            else
+            {
+                AppSettings.AddHistory(np);
+                if (filter != "") { suppressFilter = true; filterBox.Text = ""; suppressFilter = false; filter = ""; }
+            }
+            path = np;
+            loadError = err;
+            freeSpace = free;
+            all = items ?? new List<FileItem>();
+            dirty = false;
+            UpdateColumns();
+            Rebuild();
+
+            try { List.SelectedIndices.Clear(); } catch { }
+            if (pendingSelect != null)
+            {
+                SelectBy(pendingSelect);
+                pendingSelect = null;
+            }
+            else if (sel != null && sel.Count > 0)
+            {
+                for (int i = 0; i < view.Count; i++) if (sel.Contains(view[i].Path)) List.SelectedIndices.Add(i);
+                if (focusPath != null) SetFocusIndex(IndexOfPath(focusPath));
+            }
+            else if (!samePath && view.Count > 0)
+            {
+                SetFocusIndex(0);
+                try { List.EnsureVisible(0); } catch { }
+            }
+            if (samePath && top > 0) SetTop(top);
+
+            UpdateAddress();
+            UpdateNavButtons();
+            UpdateStatus();
+            SetupWatcher();
+            if (!samePath && PathChanged != null) PathChanged(this, EventArgs.Empty);
+            if (pendingRename) { pendingRename = false; BeginRename(); }
+            UpdatePreview(false);
+        }
+
+        void Rebuild()
+        {
+            List<FileItem> v;
+            if (filter.Length > 0)
+            {
+                Regex re = null;
+                if (filter.IndexOfAny(new char[] { '*', '?' }) >= 0)
+                {
+                    try { re = new Regex("^" + Regex.Escape(filter).Replace("\\*", ".*").Replace("\\?", ".") + "$", RegexOptions.IgnoreCase); } catch { }
+                }
+                string f = filter;
+                v = all.FindAll(delegate (FileItem x)
+                {
+                    if (re != null) return re.IsMatch(x.Name);
+                    return x.Name.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0;
+                });
+            }
+            else v = new List<FileItem>(all);
+            if (path != PC) v.Sort(Compare);
+            view = v;
+            lvCache = new ListViewItem[v.Count];
+            try { List.VirtualListSize = v.Count; } catch (Exception ex) { Program.Log(ex); }
+            List.Invalidate();
+        }
+
+        static int NameCmp(string a, string b)
+        {
+            if (Native.IsWindows) { try { return Native.StrCmpLogicalW(a, b); } catch { } }
+            return string.Compare(a, b, StringComparison.CurrentCultureIgnoreCase);
+        }
+
+        int Compare(FileItem a, FileItem b)
+        {
+            if (a.IsDir != b.IsDir) return a.IsDir ? -1 : 1;
+            int r = 0;
+            switch (sortCol)
+            {
+                case 1: r = a.Modified.CompareTo(b.Modified); break;
+                case 2: r = string.Compare(TypeOf(a), TypeOf(b), StringComparison.CurrentCultureIgnoreCase); break;
+                case 3: r = a.Size.CompareTo(b.Size); break;
+                default: r = NameCmp(a.Name, b.Name); break;
+            }
+            if (r != 0) return sortAsc ? r : -r;
+            return NameCmp(a.Name, b.Name);
+        }
+
+        static string TypeOf(FileItem f)
+        {
+            if (f.Type == null) f.Type = Shell.TypeName(f.Ext, f.IsDir);
+            return f.Type;
+        }
+
+        public void SortBy(int col)
+        {
+            if (path == PC) return;
+            if (col == sortCol) sortAsc = !sortAsc;
+            else { sortCol = col; sortAsc = col == 0 || col == 2; }
+            ResortKeepSelection();
+        }
+
+        void ResortKeepSelection()
+        {
+            HashSet<string> sel = new HashSet<string>(SelectedPaths(), StringComparer.OrdinalIgnoreCase);
+            FileItem f = FocusedAny();
+            Rebuild();
+            try { List.SelectedIndices.Clear(); } catch { }
+            for (int i = 0; i < view.Count; i++) if (sel.Contains(view[i].Path)) List.SelectedIndices.Add(i);
+            if (f != null) { int i = IndexOfPath(f.Path); SetFocusIndex(i); if (i >= 0) try { List.EnsureVisible(i); } catch { } }
+            UpdateColumns();
+        }
+
+        void UpdateColumns()
+        {
+            bool pc = path == PC;
+            string[] h = pc ? new string[] { "이름", "사용 가능", "종류", "전체 크기" } : new string[] { "이름", "수정한 날짜", "유형", "크기" };
+            for (int i = 0; i < 4; i++) if (List.Columns[i].Text != h[i]) List.Columns[i].Text = h[i];
+            List.SetSortArrow(pc ? -1 : sortCol, sortAsc);
+        }
+
+        void ApplyFilterNow()
+        {
+            string f = filterBox.Text.Trim();
+            if (f == filter) return;
+            filter = f;
+            Rebuild();
+            if (view.Count > 0) SetFocusIndex(0);
+            UpdateStatus();
+            UpdatePreview(false);
+        }
+
+        // ---------- 가상 목록 ----------
+        void OnRetrieve(object sender, RetrieveVirtualItemEventArgs e)
+        {
+            int i = e.ItemIndex;
+            if (i < 0 || i >= view.Count) { e.Item = new ListViewItem(new string[] { "", "", "", "" }); return; }
+            if (lvCache.Length != view.Count) lvCache = new ListViewItem[view.Count];
+            ListViewItem li = lvCache[i];
+            if (li == null)
+            {
+                FileItem f = view[i];
+                if (f.Icon == -2) f.Icon = Shell.IconIndex(f.Path, f.IsDir, f.IsDrive);
+                li = new ListViewItem(f.Name, f.Icon);
+                if (path == PC)
+                {
+                    li.SubItems.Add(f.IsDrive && f.Total > 0 ? Ui.Size(f.Free) : "");
+                    li.SubItems.Add(TypeOf(f));
+                    li.SubItems.Add(f.IsDrive && f.Total > 0 ? Ui.Size(f.Total) : "");
+                }
+                else
+                {
+                    li.SubItems.Add(Ui.Date(f.Modified));
+                    li.SubItems.Add(TypeOf(f));
+                    li.SubItems.Add(f.IsDir ? "" : Ui.SizeKB(f.Size));
+                }
+                if (f.Hidden) li.ForeColor = Color.FromArgb(135, 140, 148);
+                lvCache[i] = li;
+            }
+            e.Item = li;
+        }
+
+        void OnSearch(object sender, SearchForVirtualItemEventArgs e)
+        {
+            string t = e.Text;
+            if (string.IsNullOrEmpty(t) || view.Count == 0) return;
+            int start = Math.Max(0, e.StartIndex);
+            for (int k = 0; k < view.Count; k++)
+            {
+                int idx = (start + k) % view.Count;
+                if (view[idx].Name.StartsWith(t, StringComparison.OrdinalIgnoreCase)) { e.Index = idx; return; }
+            }
+        }
+
+        // ---------- 선택 ----------
+        public List<FileItem> SelectedItems()
+        {
+            List<FileItem> l = new List<FileItem>();
+            try { foreach (int i in List.SelectedIndices) if (i >= 0 && i < view.Count) l.Add(view[i]); } catch { }
+            return l;
+        }
+
+        public string[] SelectedPaths()
+        {
+            List<FileItem> s = SelectedItems();
+            string[] a = new string[s.Count];
+            for (int i = 0; i < a.Length; i++) a[i] = s[i].Path;
+            return a;
+        }
+
+        FileItem FocusedAny()
+        {
+            try
+            {
+                ListViewItem fi = List.FocusedItem;
+                if (fi != null && fi.Index >= 0 && fi.Index < view.Count) return view[fi.Index];
+            }
+            catch { }
+            return null;
+        }
+
+        // 미리보기 대상: 선택된 항목 중 포커스가 있는 것
+        public FileItem Current()
+        {
+            try
+            {
+                if (List.SelectedIndices.Count == 0) return null;
+                ListViewItem fi = List.FocusedItem;
+                if (fi != null && fi.Index >= 0 && fi.Index < view.Count && List.SelectedIndices.Contains(fi.Index)) return view[fi.Index];
+                int i = List.SelectedIndices[0];
+                return i < view.Count ? view[i] : null;
+            }
+            catch { return null; }
+        }
+
+        int IndexOfPath(string p)
+        {
+            for (int i = 0; i < view.Count; i++) if (Same(view[i].Path, p)) return i;
+            return -1;
+        }
+
+        void SelectBy(string nameOrPath)
+        {
+            int idx = -1;
+            for (int i = 0; i < view.Count; i++)
+                if (Same(view[i].Name, nameOrPath) || Same(view[i].Path, nameOrPath)) { idx = i; break; }
+            if (idx < 0) { if (view.Count > 0) SetFocusIndex(0); return; }
+            List.SelectedIndices.Add(idx);
+            SetFocusIndex(idx);
+            try { List.EnsureVisible(idx); } catch { }
+        }
+
+        void SetFocusIndex(int i)
+        {
+            if (i < 0 || i >= view.Count) return;
+            try { List.FocusedItem = List.Items[i]; } catch { }
+        }
+
+        int TopIndex()
+        {
+            try { if (List.View == View.Details && List.TopItem != null) return List.TopItem.Index; } catch { }
+            return -1;
+        }
+
+        void SetTop(int i)
+        {
+            if (i < 0 || i >= view.Count || List.View != View.Details) return;
+            try { List.TopItem = List.Items[i]; } catch { }
+        }
+
+        public void SelectAll()
+        {
+            try { for (int i = 0; i < view.Count; i++) List.SelectedIndices.Add(i); } catch { }
+            OnSelChanged();
+        }
+
+        public void InvertSelection()
+        {
+            try
+            {
+                HashSet<int> s = new HashSet<int>();
+                foreach (int i in List.SelectedIndices) s.Add(i);
+                List.SelectedIndices.Clear();
+                for (int i = 0; i < view.Count; i++) if (!s.Contains(i)) List.SelectedIndices.Add(i);
+            }
+            catch { }
+            OnSelChanged();
+        }
+
+        void OnSelChanged()
+        {
+            lastListUse = DateTime.Now;
+            previewTimer.Interval = Math.Max(50, AppSettings.PreviewDelay);
+            previewTimer.Stop();
+            previewTimer.Start();
+        }
+
+        public void UpdatePreview(bool force)
+        {
+            if (!previewOn || !Visible) return;
+            Preview.ShowItem(Current(), force);
+        }
+
+        void Refocus()
+        {
+            // 미리보기 처리기가 키보드 포커스를 가져가면 목록으로 되돌림 (방향키로 계속 넘겨 보기)
+            if ((DateTime.Now - lastListUse).TotalSeconds < 4 && Preview.HostHasFocus) List.Focus();
+        }
+
+        void UpdateStatus()
+        {
+            if (loadError != null) { stLeft.Text = loadError; stRight.Text = ""; return; }
+            string s = "항목 " + all.Count.ToString("#,0") + "개";
+            if (filter.Length > 0) s += " · 필터 결과 " + view.Count.ToString("#,0") + "개";
+            int sc = 0; long sz = 0; bool anyFile = false;
+            try
+            {
+                sc = List.SelectedIndices.Count;
+                if (sc > 0 && sc <= 200000)
+                    foreach (int i in List.SelectedIndices)
+                        if (i < view.Count && !view[i].IsDir) { sz += Math.Max(0, view[i].Size); anyFile = true; }
+            }
+            catch { }
+            if (sc > 0) s += " · " + sc.ToString("#,0") + "개 선택" + (anyFile ? " (" + Ui.Size(sz) + ")" : "");
+            stLeft.Text = s;
+            stRight.Text = freeSpace >= 0 ? "여유 공간 " + Ui.Size(freeSpace) : "";
+        }
+
+        void UpdateAddress() { UpdateAddress(false); }
+
+        void UpdateAddress(bool force)
+        {
+            if (force || !addr.Focused) addr.Text = DisplayPath;
+            try { addr.SelectionStart = addr.Text.Length; } catch { }
+        }
+
+        void UpdateNavButtons()
+        {
+            bBack.Enabled = back.Count > 0;
+            bFwd.Enabled = fwd.Count > 0;
+            bUp.Enabled = path != null && path != PC;
+            bPreview.Checked = previewOn;
+        }
+
+        // ---------- 감시 (다른 프로그램이 바꾼 내용 자동 반영) ----------
+        void SetupWatcher()
+        {
+            DisposeWatcher();
+            if (path == null || path == PC) return;
+            try
+            {
+                FileSystemWatcher w = new FileSystemWatcher(path);
+                w.IncludeSubdirectories = false;
+                w.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.Attributes;
+                FileSystemEventHandler h = delegate { Program.Post(MarkDirty); };
+                w.Created += h; w.Deleted += h; w.Changed += h;
+                w.Renamed += delegate { Program.Post(MarkDirty); };
+                w.Error += delegate { Program.Post(MarkDirty); };
+                w.EnableRaisingEvents = true;
+                watcher = w;
+            }
+            catch { watcher = null; }
+        }
+
+        void DisposeWatcher()
+        {
+            if (watcher != null)
+            {
+                try { watcher.EnableRaisingEvents = false; watcher.Dispose(); } catch { }
+                watcher = null;
+            }
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (Visible)
+            {
+                if (dirty && !loading) Reload(true);
+                previewTimer.Stop();
+                previewTimer.Start();
+            }
+            else
+            {
+                CommitRename(true);
+                Preview.Suspend();
+            }
+        }
+
+        // ---------- 보기 ----------
+        public int ViewMode { get { return viewMode; } }
+
+        public void SetViewMode(int m)
+        {
+            viewMode = Math.Max(0, Math.Min(2, m));
+            View v = viewMode == 1 ? View.LargeIcon : viewMode == 2 ? View.List : View.Details;
+            if (List.View != v)
+            {
+                List.View = v;
+                List.ApplyImageLists();
+                List.Invalidate();
+            }
+        }
+
+        bool applyingSplit;
+
+        void ApplyPreviewSplit()
+        {
+            applyingSplit = true;
+            try
+            {
+                if (!previewOn) { split.Panel2Collapsed = true; return; }
+                split.Panel2Collapsed = false;
+                if (split.Width < split.Panel1MinSize + split.Panel2MinSize + split.SplitterWidth + 2) return;
+                int d = (int)Math.Round(split.Width * (1.0 - previewRatio));
+                int max = split.Width - split.Panel2MinSize - split.SplitterWidth;
+                d = Math.Max(split.Panel1MinSize, Math.Min(max, d));
+                if (Math.Abs(split.SplitterDistance - d) > 2) split.SplitterDistance = d;
+            }
+            catch { }
+            finally { applyingSplit = false; }
+        }
+
+        public void SetPreview(bool on)
+        {
+            if (previewOn == on) return;
+            previewOn = on;
+            ApplyPreviewSplit();
+            if (on) UpdatePreview(true); else Preview.ClearPreview();
+            UpdateNavButtons();
+            main.UpdateToolStates();
+        }
+
+        public void TogglePreview() { SetPreview(!previewOn); }
+
+        public void ApplySettings()
+        {
+            Reload(true);
+        }
+
+        // ---------- 열기 ----------
+        public void OpenSelected()
+        {
+            List<FileItem> sel = SelectedItems();
+            if (sel.Count == 0) return;
+            if (sel.Count == 1) { OpenItem(sel[0]); return; }
+            bool first = true;
+            foreach (FileItem f in sel)
+            {
+                if (f.IsDir) { main.OpenNewTab(Pane, f.Path, false); continue; }
+                if (!first && sel.Count > 15) break;
+                Shell.Open(FindForm(), f.Path);
+                first = false;
+            }
+        }
+
+        public void OpenItem(FileItem f)
+        {
+            if (f.IsDir) { Navigate(f.Path, true, null); return; }
+            if (string.Equals(f.Ext, ".lnk", StringComparison.OrdinalIgnoreCase))
+            {
+                string t = Shell.ResolveShortcut(f.Path);
+                if (t != null && Directory.Exists(t)) { Navigate(t, true, null); return; }
+            }
+            Shell.Open(FindForm(), f.Path);
+        }
+
+        void OnListDoubleClick(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            ListViewHitTestInfo h = null;
+            try { h = List.HitTest(e.Location); } catch { }
+            if (h != null && h.Item != null && h.Item.Index < view.Count) OpenItem(view[h.Item.Index]);
+            else if (h == null || h.Item == null) GoUp();   // 빈 곳을 두 번 클릭하면 상위 폴더
+        }
+
+        // ---------- 주소줄 ----------
+        class AddrItem
+        {
+            public string Text, Path;
+            public AddrItem(string t, string p) { Text = t; Path = p; }
+            public override string ToString() { return Text; }
+        }
+
+        void FillAddrDrop()
+        {
+            addr.Items.Clear();
+            addr.Items.Add(new AddrItem("내 PC", PC));
+            try
+            {
+                foreach (DriveInfo d in DriveInfo.GetDrives()) addr.Items.Add(new AddrItem("    " + d.Name, d.Name));
+            }
+            catch { }
+            foreach (string h in AppSettings.History) addr.Items.Add(new AddrItem(h, h));
+        }
+
+        void AddrKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.SuppressKeyPress = true;
+                string t = addr.Text;
+                if (addr.DroppedDown) addr.DroppedDown = false;
+                Navigate(t, true, null);
+                FocusList();
+            }
+            else if (e.KeyCode == Keys.Escape)
+            {
+                e.SuppressKeyPress = true;
+                UpdateAddress(true);
+                FocusList();
+            }
+        }
+
+        public void FocusAddress() { addr.Focus(); addr.SelectAll(); }
+        public void FocusFilter() { if (filterBox.Visible) { filterBox.Focus(); filterBox.SelectAll(); } }
+
+        public void FocusList()
+        {
+            try { List.Focus(); } catch { }
+        }
+
+        // ---------- 파일 작업 ----------
+        bool CanWrite { get { return path != null && path != PC && loadError == null; } }
+
+        public void CopySel(bool cut)
+        {
+            if (path == PC) return;
+            string[] p = SelectedPaths();
+            if (p.Length == 0) return;
+            FileOps.SetClipboard(p, cut);
+            if (cut) PreviewRegistry.ReleaseAll(p);
+        }
+
+        public void Paste() { PasteInto(path); }
+
+        void PasteInto(string dir)
+        {
+            if (dir == null || dir == PC) return;
+            bool cut;
+            string[] files = FileOps.GetClipboard(out cut);
+            if (files == null || files.Length == 0) return;
+            if (cut) FileOps.Move(this, files, dir, delegate (bool ok) { if (ok) try { Clipboard.Clear(); } catch { } });
+            else FileOps.Copy(this, files, dir, null);
+        }
+
+        public void DeleteSel(bool permanent)
+        {
+            if (path == PC) return;
+            string[] p = SelectedPaths();
+            if (p.Length == 0) return;
+            FileOps.Delete(this, p, permanent, null);
+        }
+
+        public void CopyPath()
+        {
+            string[] p = SelectedPaths();
+            string s = p.Length > 0 ? string.Join("\r\n", p) : (path == PC ? "" : path);
+            if (string.IsNullOrEmpty(s)) return;
+            try { Clipboard.SetText(s); } catch { }
+        }
+
+        public void ShowProperties()
+        {
+            string[] p = SelectedPaths();
+            if (p.Length > 0) Shell.Properties(FindForm(), p[0]);
+            else if (path != null && path != PC) Shell.Properties(FindForm(), path);
+        }
+
+        public void NewFolder()
+        {
+            if (!CanWrite) return;
+            string name = FileOps.UniqueName(path, "새 폴더", "");
+            try { Directory.CreateDirectory(System.IO.Path.Combine(path, name)); }
+            catch (Exception ex) { Ui.Error(FindForm(), "폴더를 만들지 못했습니다.\n" + ex.Message); return; }
+            pendingSelect = name; pendingRename = true;
+            Reload(true);
+        }
+
+        public void NewFile(ShellMenu.NewItem ni)
+        {
+            if (!CanWrite) return;
+            try
+            {
+                string p = ShellMenu.CreateNew(path, ni);
+                pendingSelect = System.IO.Path.GetFileName(p); pendingRename = true;
+                Reload(true);
+            }
+            catch (Exception ex) { Ui.Error(FindForm(), "파일을 만들지 못했습니다.\n" + ex.Message); }
+        }
+
+        public void CopyMoveTo(string dest, bool move)
+        {
+            string[] p = SelectedPaths();
+            if (p.Length == 0 || dest == null || dest == PC) return;
+            if (move) FileOps.Move(this, p, dest, null); else FileOps.Copy(this, p, dest, null);
+        }
+
+        // ---------- 이름 바꾸기 (F2) ----------
+        public void BeginRename()
+        {
+            if (!CanWrite) return;
+            FileItem it = Current();
+            if (it == null) return;
+            int idx = view.IndexOf(it);
+            if (idx < 0) return;
+            try { List.EnsureVisible(idx); } catch { }
+            Rectangle r;
+            try { r = List.GetItemRect(idx, ItemBoundsPortion.Label); } catch { return; }
+            if (renameBox == null)
+            {
+                renameBox = new TextBox();
+                renameBox.BorderStyle = BorderStyle.FixedSingle;
+                renameBox.Font = List.Font;
+                renameBox.Visible = false;
+                renameBox.KeyDown += delegate (object s, KeyEventArgs e)
+                {
+                    if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; CommitRename(true); }
+                    else if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; CommitRename(false); }
+                };
+                renameBox.LostFocus += delegate { CommitRename(true); };
+                List.Controls.Add(renameBox);
+            }
+            renameItem = it;
+            renameBox.Text = it.Name;
+            int w = Math.Max(r.Width, TextRenderer.MeasureText(it.Name, List.Font).Width + Ui.S(28));
+            w = Math.Max(Ui.S(80), Math.Min(w, List.ClientSize.Width - r.X - Ui.S(4)));
+            renameBox.Bounds = new Rectangle(r.X, r.Y + (r.Height - renameBox.Height) / 2, w, renameBox.Height);
+            renameBox.Visible = true;
+            renameBox.BringToFront();
+            renameBox.Focus();
+            int dot = it.IsDir ? -1 : it.Name.LastIndexOf('.');
+            renameBox.Select(0, dot > 0 ? dot : it.Name.Length);
+        }
+
+        void CommitRename(bool apply)
+        {
+            if (renameItem == null || renameBox == null) return;
+            FileItem it = renameItem;
+            renameItem = null;
+            string nn = renameBox.Text.Trim();
+            renameBox.Visible = false;
+            if (List.Visible) FocusList();
+            if (!apply || nn.Length == 0 || nn == it.Name) return;
+            if (nn.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) >= 0)
+            {
+                Ui.Error(FindForm(), "파일 이름에 다음 문자는 쓸 수 없습니다.\n\\ / : * ? \" < > |");
+                return;
+            }
+            if (!it.IsDir && !string.Equals(System.IO.Path.GetExtension(nn), it.Ext, StringComparison.OrdinalIgnoreCase)
+                && !Ui.Ask(FindForm(), "확장명을 바꾸면 파일을 열 수 없게 될 수도 있습니다.\n그래도 바꾸시겠습니까?")) return;
+            pendingSelect = nn;
+            if (!FileOps.Rename(this, it.Path, nn)) pendingSelect = null;
+            Reload(true);
+        }
+
+        // ---------- 마우스 오른쪽 메뉴 ----------
+        void OnListMouseUp(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Middle)
+            {
+                // 가운데 버튼으로 폴더를 누르면 새 탭으로 열기
+                ListViewHitTestInfo mh = null;
+                try { mh = List.HitTest(e.Location); } catch { }
+                if (mh != null && mh.Item != null && mh.Item.Index < view.Count && view[mh.Item.Index].IsDir)
+                    main.OpenNewTab(Pane, view[mh.Item.Index].Path, false);
+                return;
+            }
+            if (e.Button != MouseButtons.Right) return;
+            ListViewHitTestInfo h = null;
+            try { h = List.HitTest(e.Location); } catch { }
+            if (h != null && h.Item != null)
+            {
+                if (!List.SelectedIndices.Contains(h.Item.Index))
+                {
+                    List.SelectedIndices.Clear();
+                    List.SelectedIndices.Add(h.Item.Index);
+                }
+                SetFocusIndex(h.Item.Index);
+                ShowItemMenu(List.PointToScreen(e.Location));
+            }
+            else
+            {
+                try { List.SelectedIndices.Clear(); } catch { }
+                ShowBackgroundMenu(List.PointToScreen(e.Location));
+            }
+        }
+
+        public void ShowContextMenuForSelection()
+        {
+            FileItem c = Current();
+            Point pt;
+            if (c != null)
+            {
+                int i = view.IndexOf(c);
+                Rectangle r = Rectangle.Empty;
+                try { r = List.GetItemRect(i, ItemBoundsPortion.Label); } catch { }
+                pt = List.PointToScreen(new Point(r.Left + Ui.S(12), r.Bottom));
+                ShowItemMenu(pt);
+            }
+            else ShowBackgroundMenu(List.PointToScreen(new Point(Ui.S(20), Ui.S(30))));
+        }
+
+        const int XNewTab = 1, XCopyPath = 2, XCopyTo = 100, XMoveTo = 200;
+
+        void ShowItemMenu(Point screen)
+        {
+            List<FileItem> sel = SelectedItems();
+            if (sel.Count == 0) return;
+            string[] paths = SelectedPaths();
+            List<ShellMenu.Extra> extras = new List<ShellMenu.Extra>();
+            if (sel.Count == 1 && sel[0].IsDir) extras.Add(new ShellMenu.Extra("새 탭에서 열기", XNewTab));
+            if (path != PC)
+            {
+                List<KeyValuePair<int, string>> targets = main.OtherTargets(Pane);
+                if (targets.Count > 0)
+                {
+                    ShellMenu.Extra copy = new ShellMenu.Extra("다른 창으로 복사", 0);
+                    ShellMenu.Extra move = new ShellMenu.Extra("다른 창으로 이동", 0);
+                    copy.Children = new List<ShellMenu.Extra>();
+                    move.Children = new List<ShellMenu.Extra>();
+                    foreach (KeyValuePair<int, string> t in targets)
+                    {
+                        bool ok = t.Value != null && t.Value != PC && !Same(t.Value, path);
+                        string label = "창 " + (t.Key + 1) + ":  " + (t.Value == PC ? "내 PC" : t.Value);
+                        ShellMenu.Extra c = new ShellMenu.Extra(label, XCopyTo + t.Key); c.Enabled = ok; copy.Children.Add(c);
+                        ShellMenu.Extra mv = new ShellMenu.Extra(label, XMoveTo + t.Key); mv.Enabled = ok; move.Children.Add(mv);
+                    }
+                    extras.Add(copy);
+                    extras.Add(move);
+                }
+            }
+            extras.Add(new ShellMenu.Extra("경로 복사", XCopyPath));
+            bool shift = (ModifierKeys & Keys.Shift) != 0;
+            int r = ShellMenu.Show(List, paths, screen, extras, shift, BeginRename);
+            if (r < 0) { ShowFallbackMenu(screen, sel); return; }
+            RunExtra(r, sel);
+        }
+
+        void RunExtra(int r, List<FileItem> sel)
+        {
+            if (r == XNewTab && sel.Count > 0) main.OpenNewTab(Pane, sel[0].Path, false);
+            else if (r == XCopyPath) CopyPath();
+            else if (r >= XMoveTo && r < XMoveTo + 4) CopyMoveTo(main.PanePath(r - XMoveTo), true);
+            else if (r >= XCopyTo && r < XCopyTo + 4) CopyMoveTo(main.PanePath(r - XCopyTo), false);
+        }
+
+        // 윈도우 메뉴를 띄울 수 없을 때 쓰는 기본 메뉴
+        void ShowFallbackMenu(Point screen, List<FileItem> sel)
+        {
+            ContextMenuStrip m = new ContextMenuStrip();
+            m.Items.Add("열기", null, delegate { OpenSelected(); });
+            if (sel.Count == 1 && sel[0].IsDir) m.Items.Add("새 탭에서 열기", null, delegate { main.OpenNewTab(Pane, sel[0].Path, false); });
+            m.Items.Add(new ToolStripSeparator());
+            m.Items.Add("잘라내기", null, delegate { CopySel(true); });
+            m.Items.Add("복사", null, delegate { CopySel(false); });
+            m.Items.Add("삭제", null, delegate { DeleteSel(false); });
+            m.Items.Add("이름 바꾸기", null, delegate { BeginRename(); });
+            m.Items.Add(new ToolStripSeparator());
+            AddOtherPaneItems(m.Items, true);
+            m.Items.Add("경로 복사", null, delegate { CopyPath(); });
+            m.Items.Add("속성", null, delegate { ShowProperties(); });
+            ShowAndDispose(m, screen);
+        }
+
+        void AddOtherPaneItems(ToolStripItemCollection items, bool forSelection)
+        {
+            List<KeyValuePair<int, string>> targets = main.OtherTargets(Pane);
+            if (targets.Count == 0) return;
+            if (forSelection)
+            {
+                ToolStripMenuItem copy = new ToolStripMenuItem("다른 창으로 복사");
+                ToolStripMenuItem move = new ToolStripMenuItem("다른 창으로 이동");
+                foreach (KeyValuePair<int, string> t in targets)
+                {
+                    string dest = t.Value;
+                    bool ok = dest != null && dest != PC && !Same(dest, path);
+                    string label = "창 " + (t.Key + 1) + ":  " + (dest == PC ? "내 PC" : dest);
+                    ToolStripItem c = copy.DropDownItems.Add(label, null, delegate { CopyMoveTo(dest, false); }); c.Enabled = ok;
+                    ToolStripItem mv = move.DropDownItems.Add(label, null, delegate { CopyMoveTo(dest, true); }); mv.Enabled = ok;
+                }
+                items.Add(copy);
+                items.Add(move);
+            }
+            else
+            {
+                ToolStripMenuItem open = new ToolStripMenuItem("이 폴더를 다른 창에서 열기");
+                foreach (KeyValuePair<int, string> t in targets)
+                {
+                    int pi = t.Key;
+                    open.DropDownItems.Add("창 " + (pi + 1), null, delegate { main.OpenInPane(pi, path); });
+                }
+                items.Add(open);
+            }
+        }
+
+        void ShowBackgroundMenu(Point screen)
+        {
+            ContextMenuStrip m = new ContextMenuStrip();
+            ToolStripMenuItem viewMenu = new ToolStripMenuItem("보기");
+            AddViewItems(viewMenu.DropDownItems);
+            m.Items.Add(viewMenu);
+            m.Items.Add("새로 고침", null, delegate { Reload(true); });
+            if (path != PC)
+            {
+                m.Items.Add(new ToolStripSeparator());
+                ToolStripItem paste = m.Items.Add("붙여넣기", null, delegate { Paste(); });
+                paste.Enabled = FileOps.ClipboardHasFiles() && CanWrite;
+                m.Items.Add(new ToolStripSeparator());
+                ToolStripItem nf = m.Items.Add("새 폴더", null, delegate { NewFolder(); });
+                nf.Enabled = CanWrite;
+                ToolStripMenuItem nw = new ToolStripMenuItem("새로 만들기");
+                nw.Enabled = CanWrite;
+                try
+                {
+                    foreach (ShellMenu.NewItem ni in ShellMenu.NewItems())
+                    {
+                        ShellMenu.NewItem cap = ni;
+                        nw.DropDownItems.Add(ni.TypeName + "  (" + ni.Ext + ")", null, delegate { NewFile(cap); });
+                    }
+                }
+                catch { }
+                if (nw.DropDownItems.Count > 0) m.Items.Add(nw);
+                m.Items.Add(new ToolStripSeparator());
+                AddOtherPaneItems(m.Items, false);
+                m.Items.Add("경로 복사", null, delegate { CopyPath(); });
+                m.Items.Add("탐색기에서 열기", null, delegate { Shell.ShowInExplorer(path, false); });
+                m.Items.Add("명령 프롬프트 열기", null, delegate { Shell.RunIn("cmd.exe", path); });
+                m.Items.Add("PowerShell 열기", null, delegate { Shell.RunIn("powershell.exe", path); });
+                m.Items.Add(new ToolStripSeparator());
+                m.Items.Add("속성", null, delegate { Shell.Properties(FindForm(), path); });
+            }
+            ShowAndDispose(m, screen);
+        }
+
+        void AddViewItems(ToolStripItemCollection items)
+        {
+            string[] modes = { "자세히", "큰 아이콘", "목록" };
+            for (int i = 0; i < 3; i++)
+            {
+                int mode = i;
+                ToolStripMenuItem it = new ToolStripMenuItem(modes[i], null, delegate { SetViewMode(mode); });
+                it.Checked = viewMode == i;
+                items.Add(it);
+            }
+            if (path != PC)
+            {
+                items.Add(new ToolStripSeparator());
+                string[] cols = { "이름순", "수정한 날짜순", "유형순", "크기순" };
+                for (int i = 0; i < 4; i++)
+                {
+                    int c = i;
+                    ToolStripMenuItem it = new ToolStripMenuItem(cols[i], null, delegate { if (sortCol != c) SortBy(c); });
+                    it.Checked = sortCol == i;
+                    items.Add(it);
+                }
+                ToolStripMenuItem asc = new ToolStripMenuItem("오름차순", null, delegate { if (!sortAsc) { sortAsc = true; ResortKeepSelection(); } });
+                asc.Checked = sortAsc;
+                ToolStripMenuItem desc = new ToolStripMenuItem("내림차순", null, delegate { if (sortAsc) { sortAsc = false; ResortKeepSelection(); } });
+                desc.Checked = !sortAsc;
+                items.Add(new ToolStripSeparator());
+                items.Add(asc); items.Add(desc);
+            }
+            items.Add(new ToolStripSeparator());
+            ToolStripMenuItem hid = new ToolStripMenuItem("숨김 파일 표시", null, delegate { main.ToggleHidden(); });
+            hid.Checked = AppSettings.ShowHidden;
+            items.Add(hid);
+            ToolStripMenuItem pv = new ToolStripMenuItem("미리보기 창", null, delegate { TogglePreview(); });
+            pv.Checked = previewOn;
+            pv.ShortcutKeyDisplayString = "Alt+P";
+            items.Add(pv);
+        }
+
+        void ShowViewMenu(Control c, Point at)
+        {
+            ContextMenuStrip m = new ContextMenuStrip();
+            AddViewItems(m.Items);
+            ShowAndDispose(m, c.PointToScreen(at));
+        }
+
+        void ShowFavMenu()
+        {
+            ContextMenuStrip m = new ContextMenuStrip();
+            main.FillGoMenu(m.Items, this);
+            ShowAndDispose(m, bFav.PointToScreen(new Point(0, bFav.Height)));
+        }
+
+        static void ShowAndDispose(ContextMenuStrip m, Point screen)
+        {
+            m.Closed += delegate (object s, ToolStripDropDownClosedEventArgs e)
+            {
+                Program.Post(delegate { m.Dispose(); });
+            };
+            m.Show(screen);
+        }
+
+        // ---------- 끌어서 놓기 ----------
+        void OnItemDrag(object sender, ItemDragEventArgs e)
+        {
+            if (path == PC) return;
+            string[] p = SelectedPaths();
+            if (p.Length == 0) return;
+            PreviewRegistry.ReleaseAll(p);
+            DataObject d = new DataObject();
+            StringCollection sc = new StringCollection();
+            sc.AddRange(p);
+            d.SetFileDropList(sc);
+            try { List.DoDragDrop(d, DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link); }
+            catch (Exception ex) { Program.Log(ex); }
+            SetDropHi(-1);
+            UpdatePreview(false);
+        }
+
+        static string[] DropFiles(IDataObject data)
+        {
+            try
+            {
+                if (data == null || !data.GetDataPresent(DataFormats.FileDrop)) return null;
+                return data.GetData(DataFormats.FileDrop) as string[];
+            }
+            catch { return null; }
+        }
+
+        static DragDropEffects DropEffect(DragEventArgs e, string[] files, string target)
+        {
+            if (files == null || files.Length == 0 || target == null || target == PC) return DragDropEffects.None;
+            bool sameFolder = true;
+            foreach (string f in files)
+            {
+                if (Same(f, target)) return DragDropEffects.None;
+                if (Directory.Exists(f) && FileOps.IsInside(target, f)) return DragDropEffects.None;
+                if (!Same((System.IO.Path.GetDirectoryName(f) ?? "").TrimEnd('\\'), target.TrimEnd('\\'))) sameFolder = false;
+            }
+            bool ctrl = (e.KeyState & 8) != 0, shift = (e.KeyState & 4) != 0;
+            DragDropEffects eff;
+            if (ctrl) eff = DragDropEffects.Copy;
+            else if (shift) eff = DragDropEffects.Move;
+            else
+            {
+                string r1 = System.IO.Path.GetPathRoot(files[0]) ?? "", r2 = System.IO.Path.GetPathRoot(target) ?? "";
+                eff = Same(r1, r2) ? DragDropEffects.Move : DragDropEffects.Copy;
+            }
+            if (sameFolder && eff == DragDropEffects.Move) return DragDropEffects.None;
+            if ((e.AllowedEffect & eff) == 0) eff = (e.AllowedEffect & DragDropEffects.Copy) != 0 ? DragDropEffects.Copy : DragDropEffects.None;
+            return eff;
+        }
+
+        string DropTarget(DragEventArgs e, string[] files, out int hiIndex)
+        {
+            hiIndex = -1;
+            Point pt = List.PointToClient(new Point(e.X, e.Y));
+            ListViewHitTestInfo h = null;
+            try { h = List.HitTest(pt); } catch { }
+            if (h != null && h.Item != null && h.Item.Index < view.Count)
+            {
+                FileItem f = view[h.Item.Index];
+                bool dragged = false;
+                foreach (string s in files) if (Same(s, f.Path)) { dragged = true; break; }
+                if (f.IsDir && !dragged) { hiIndex = h.Item.Index; return f.Path; }
+            }
+            // 가장자리에서 자동 스크롤
+            try
+            {
+                if (List.View == View.Details && List.TopItem != null)
+                {
+                    if (pt.Y < Ui.S(28) && List.TopItem.Index > 0) List.EnsureVisible(List.TopItem.Index - 1);
+                    else if (pt.Y > List.ClientSize.Height - Ui.S(20))
+                    {
+                        int rows = Math.Max(1, List.ClientSize.Height / Math.Max(1, List.GetItemRect(List.TopItem.Index).Height));
+                        int next = Math.Min(view.Count - 1, List.TopItem.Index + rows);
+                        if (next >= 0) List.EnsureVisible(next);
+                    }
+                }
+            }
+            catch { }
+            return CanWrite ? path : null;
+        }
+
+        void SetDropHi(int i)
+        {
+            if (dropHi == i) return;
+            if (dropHi >= 0) List.SetItemStateBit(dropHi, Native.LVIS_DROPHILITED, false);
+            dropHi = i;
+            if (dropHi >= 0) List.SetItemStateBit(dropHi, Native.LVIS_DROPHILITED, true);
+        }
+
+        void OnListDragOver(object sender, DragEventArgs e)
+        {
+            string[] files = DropFiles(e.Data);
+            if (files == null) { e.Effect = DragDropEffects.None; return; }
+            int hi;
+            string target = DropTarget(e, files, out hi);
+            e.Effect = DropEffect(e, files, target);
+            SetDropHi(e.Effect != DragDropEffects.None ? hi : -1);
+        }
+
+        void OnListDrop(object sender, DragEventArgs e)
+        {
+            string[] files = DropFiles(e.Data);
+            int hi;
+            string target = files == null ? null : DropTarget(e, files, out hi);
+            SetDropHi(-1);
+            DragDropEffects eff = DropEffect(e, files, target);
+            DoDrop(files, target, eff);
+            // 이동은 이 앱이 직접 하므로, 원본 프로그램이 지우지 않도록 '아무것도 안 함'으로 알림
+            e.Effect = eff == DragDropEffects.Move ? DragDropEffects.None : eff;
+        }
+
+        void DoDrop(string[] files, string target, DragDropEffects eff)
+        {
+            if (files == null || target == null) return;
+            if (eff == DragDropEffects.Move) FileOps.Move(this, files, target, null);
+            else if (eff == DragDropEffects.Copy) FileOps.Copy(this, files, target, null);
+        }
+
+        // 탭 위로 끌어 놓을 때 (그 탭의 폴더가 대상)
+        public void TabDragOver(DragEventArgs e)
+        {
+            string[] files = DropFiles(e.Data);
+            e.Effect = CanWrite ? DropEffect(e, files, path) : DragDropEffects.None;
+        }
+
+        public void TabDrop(DragEventArgs e)
+        {
+            string[] files = DropFiles(e.Data);
+            if (!CanWrite) { e.Effect = DragDropEffects.None; return; }
+            DragDropEffects eff = DropEffect(e, files, path);
+            DoDrop(files, path, eff);
+            e.Effect = eff == DragDropEffects.Move ? DragDropEffects.None : eff;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                DisposeWatcher();
+                refreshTimer.Dispose(); previewTimer.Dispose(); filterTimer.Dispose(); refocusTimer.Dispose();
+                loadGen++;
+            }
+            base.Dispose(disposing);
+        }
+    }
+}
