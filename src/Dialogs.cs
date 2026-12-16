@@ -32,7 +32,9 @@ namespace QuadPane
 
     class SettingsDialog : Form
     {
-        readonly CheckBox cRestore, cHidden, cSystem, cHandlers, cNewSame, cLink;
+        readonly CheckBox cRestore, cHidden, cSystem, cHandlers, cNewSame, cLink, cViewAll;
+        readonly ComboBox cbView;
+        public bool ApplyViewToAll { get { return cViewAll.Checked; } }
         readonly NumericUpDown nDelay, nDepth;
         readonly TextBox tRoots;
 
@@ -51,6 +53,14 @@ namespace QuadPane
             cRestore = Check("시작할 때 지난번 탭과 창 배치 그대로 열기", AppSettings.RestoreTabs, ref y);
             cNewSame = Check("새 탭은 지금 폴더로 열기 (끄면 '내 PC'로 열기)", AppSettings.NewTabSame, ref y);
             cLink = Check("4창에서 가로 분할선을 왼쪽·오른쪽 함께 움직이기", AppSettings.LinkSplitters, ref y);
+            Label lv = new Label(); lv.Text = "새 탭 보기 방식:"; lv.SetBounds(Ui.S(18), y + Ui.S(4), Ui.S(120), Ui.S(22));
+            cbView = new ComboBox(); cbView.DropDownStyle = ComboBoxStyle.DropDownList;
+            cbView.Items.AddRange(new object[] { "자세히", "큰 아이콘", "목록", "미리 보기 그림 (썸네일)" });
+            cbView.SelectedIndex = Math.Max(0, Math.Min(3, AppSettings.DefaultView));
+            cbView.SetBounds(Ui.S(140), y, Ui.S(170), Ui.S(24));
+            cViewAll = new CheckBox(); cViewAll.Text = "열린 탭에도 적용"; cViewAll.SetBounds(Ui.S(322), y + Ui.S(1), Ui.S(180), Ui.S(24));
+            Controls.Add(lv); Controls.Add(cbView); Controls.Add(cViewAll);
+            y += Ui.S(32);
             y += Ui.S(8);
             cHidden = Check("숨김 파일 표시", AppSettings.ShowHidden, ref y);
             cSystem = Check("보호된 운영 체제 파일도 표시 (권장하지 않음)", AppSettings.ShowSystem, ref y);
@@ -88,9 +98,11 @@ namespace QuadPane
             nDepth = new NumericUpDown(); nDepth.Minimum = 1; nDepth.Maximum = 6; nDepth.Value = Math.Max(1, Math.Min(6, AppSettings.CaseDepth));
             nDepth.SetBounds(Ui.S(354), y, Ui.S(60), Ui.S(24));
             Controls.Add(ldp); Controls.Add(nDepth);
+            y += Ui.S(44);
 
-            Button ok = new Button(); ok.Text = "확인"; ok.DialogResult = DialogResult.OK; ok.SetBounds(Ui.S(330), Ui.S(456), Ui.S(84), Ui.S(30));
-            Button cancel = new Button(); cancel.Text = "취소"; cancel.DialogResult = DialogResult.Cancel; cancel.SetBounds(Ui.S(420), Ui.S(456), Ui.S(84), Ui.S(30));
+            Button ok = new Button(); ok.Text = "확인"; ok.DialogResult = DialogResult.OK; ok.SetBounds(Ui.S(330), y, Ui.S(84), Ui.S(30));
+            Button cancel = new Button(); cancel.Text = "취소"; cancel.DialogResult = DialogResult.Cancel; cancel.SetBounds(Ui.S(420), y, Ui.S(84), Ui.S(30));
+            ClientSize = new Size(Ui.S(520), y + Ui.S(44));
             Controls.Add(ok); Controls.Add(cancel);
             AcceptButton = ok; CancelButton = cancel;
             ok.Click += delegate
@@ -102,6 +114,7 @@ namespace QuadPane
                 AppSettings.ShowSystem = cSystem.Checked;
                 AppSettings.UseHandlers = cHandlers.Checked;
                 AppSettings.PreviewDelay = (int)nDelay.Value;
+                AppSettings.DefaultView = Math.Max(0, cbView.SelectedIndex);
                 AppSettings.CaseDepth = (int)nDepth.Value;
                 AppSettings.CaseRoots.Clear();
                 foreach (string line in tRoots.Lines)

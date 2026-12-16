@@ -499,6 +499,7 @@ namespace QuadPane
         {
             FolderView cur = pane.ActiveView;
             TabState st = cur != null ? cur.GetState() : new TabState();
+            st.ViewMode = AppSettings.DefaultView;
             if (!AppSettings.NewTabSame || cur == null) st.Path = FolderView.PC;
             FolderView v = pane.AddTab(st, true, pane.ActiveIndex + 1);
             SetActivePane(pane);
@@ -509,6 +510,7 @@ namespace QuadPane
         {
             FolderView cur = pane.ActiveView;
             TabState st = cur != null ? cur.GetState() : new TabState();
+            st.ViewMode = AppSettings.DefaultView;
             st.Path = path;
             FolderView v = pane.AddTab(st, activate, pane.ActiveIndex + 1);
             if (activate) { SetActivePane(pane); v.FocusList(); }
@@ -828,6 +830,7 @@ namespace QuadPane
             using (SettingsDialog d = new SettingsDialog())
             {
                 if (d.ShowDialog(this) != DialogResult.OK) return;
+                if (d.ApplyViewToAll) foreach (FolderView v in AllViews()) v.SetViewMode(AppSettings.DefaultView);
             }
             if (hidden != AppSettings.ShowHidden || sys != AppSettings.ShowSystem)
             {

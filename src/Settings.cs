@@ -15,7 +15,7 @@ namespace QuadPane
         public double PreviewRatio = 0.42;
         public int SortCol;
         public bool SortAsc = true;
-        public int ViewMode;   // 0 자세히, 1 큰 아이콘, 2 목록, 3 미리 보기 그림
+        public int ViewMode = AppSettings.DefaultView;   // 0 자세히, 1 큰 아이콘, 2 목록, 3 미리 보기 그림
         public int[] ColWidths;
         public bool Tree;
         public int TreeWidth = 220;   // 96 DPI 기준 픽셀
@@ -68,6 +68,8 @@ namespace QuadPane
         public static bool ShowHidden, ShowSystem;
         public static bool UseHandlers = true, RestoreTabs = true, NewTabSame = true, LinkSplitters = true;
         public static int PreviewDelay = 250;
+        public static int DefaultView = 2;   // 새 탭 보기 방식 (기본: 목록)
+        public static HashSet<string> OwnPreview = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // 윈도우 처리기 대신 직접 그릴 확장자
         public static int ActivePane;
         public static PaneState[] Panes = new PaneState[4];
         public static List<Favorite> Favorites = new List<Favorite>();
@@ -125,6 +127,11 @@ namespace QuadPane
                 NewTabSame = Bool(r, "newTabSame", true);
                 LinkSplitters = Bool(r, "linkSplitters", true);
                 PreviewDelay = Math.Max(50, Math.Min(3000, Int(r, "previewDelay", 250)));
+                DefaultView = Math.Max(0, Math.Min(3, Int(r, "defaultView", 2)));
+                // 1.2.0 전에 저장된 탭은 '자세히'가 기본이었으므로 한 번만 새 기본(목록)으로 바꿈
+                migrateView = OlderThan(r.GetAttribute("version"), 1, 2);
+                OwnPreview.Clear();
+                foreach (string x in r.GetAttribute("ownPreview").Split(new char[] { ',', ' ' }, StringSplitOptions.RemoveEmptyEntries)) OwnPreview.Add(x.StartsWith(".") ? x : "." + x);
                 ActivePane = Int(r, "activePane", 0);
                 Maximized = Bool(r, "maximized", false);
                 string b = r.GetAttribute("bounds");
@@ -176,6 +183,18 @@ namespace QuadPane
             }
         }
 
+        static bool migrateView;
+
+        static bool OlderThan(string ver, int major, int minor)
+        {
+            if (string.IsNullOrEmpty(ver)) return true;
+            string[] p = ver.Split('.');
+            int a, b = 0;
+            if (!int.TryParse(p[0], out a)) return true;
+            if (p.Length > 1) int.TryParse(p[1], out b);
+            return a < major || (a == major && b < minor);
+        }
+
         static void Defaults()
         {
             Layout = 5;
@@ -214,6 +233,10 @@ namespace QuadPane
                     w.WriteAttributeString("newTabSame", NewTabSame ? "1" : "0");
                     w.WriteAttributeString("linkSplitters", LinkSplitters ? "1" : "0");
                     w.WriteAttributeString("previewDelay", PreviewDelay.ToString(Inv));
+                    w.WriteAttributeString("defaultView", DefaultView.ToString(Inv));
+                    List<string> own = new List<string>(OwnPreview);
+                    own.Sort(StringComparer.OrdinalIgnoreCase);
+                    w.WriteAttributeString("ownPreview", string.Join(",", own.ToArray()));
                     w.WriteAttributeString("activePane", ActivePane.ToString(Inv));
                     w.WriteAttributeString("maximized", Maximized ? "1" : "0");
                     w.WriteAttributeString("caseDepth", CaseDepth.ToString(Inv));
@@ -314,7 +337,8 @@ namespace QuadPane
                     if (double.TryParse(te.GetAttribute("previewRatio"), NumberStyles.Float, Inv, out pr)) t.PreviewRatio = Math.Max(0.1, Math.Min(0.85, pr));
                     t.SortCol = Int(te, "sortCol", 0);
                     t.SortAsc = Bool(te, "sortAsc", true);
-                    t.ViewMode = Math.Max(0, Math.Min(3, Int(te, "view", 0)));
+                    t.ViewMode = Math.Max(0, Math.Min(3, Int(te, "view", DefaultView)));
+                    if (migrateView && t.ViewMode == 0) t.ViewMode = DefaultView;
                     t.Tree = Bool(te, "tree", false);
                     t.TreeWidth = Math.Max(80, Math.Min(800, Int(te, "treeWidth", 220)));
                     string cw = te.GetAttribute("cols");

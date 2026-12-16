@@ -53,6 +53,35 @@ namespace QuadPane
 
         public static void ClearCache() { cache.Clear(); }
 
+        // 미리보기 정보 창용: 처리기 이름·파일·실행 방식
+        public static string Describe(Guid g)
+        {
+            string id = g.ToString("B").ToUpperInvariant();
+            StringBuilder sb = new StringBuilder();
+            sb.Append("  ").Append(id).Append('\n');
+            foreach (string root in new string[] { @"CLSID\", @"WOW6432Node\CLSID\" })
+            {
+                try
+                {
+                    using (RegistryKey k = Registry.ClassesRoot.OpenSubKey(root + id))
+                    {
+                        if (k == null) continue;
+                        string name = k.GetValue("") as string;
+                        if (!string.IsNullOrEmpty(name)) sb.Append("  이름: ").Append(name).Append('\n');
+                        using (RegistryKey s = k.OpenSubKey("InprocServer32"))
+                        {
+                            string dll = s == null ? null : s.GetValue("") as string;
+                            if (!string.IsNullOrEmpty(dll)) sb.Append("  파일: ").Append(dll).Append(root.StartsWith("WOW") ? " (32비트)" : "").Append('\n');
+                        }
+                        string app = k.GetValue("AppID") as string;
+                        if (!string.IsNullOrEmpty(app)) sb.Append("  실행: ").Append(app.ToUpperInvariant() == "{6D2B5079-2F0B-48DD-AB7F-97CEC514D30B}" ? "별도 프로세스(prevhost, 64비트)" : app.ToUpperInvariant() == "{534A1E02-D58F-44F0-B58B-36CBED287C7C}" ? "별도 프로세스(prevhost, 32비트)" : app).Append('\n');
+                    }
+                }
+                catch { }
+            }
+            return sb.ToString();
+        }
+
         static string FromRegistry(string ext)
         {
             string sub = "ShellEx\\" + Native.IID_IPreviewHandler_String;

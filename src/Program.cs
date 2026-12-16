@@ -9,15 +9,15 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("4분할 탐색기 (QuadPane)")]
 [assembly: AssemblyCompany("jkwoo")]
 [assembly: AssemblyCopyright("© 2026 jkwoo")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace QuadPane
 {
     static class Program
     {
         public const string AppName = "4분할 탐색기";
-        public const string Version = "1.1.0";
+        public const string Version = "1.2.0";
         public static SynchronizationContext UiContext;
 
         [STAThread]
@@ -32,10 +32,13 @@ namespace QuadPane
             SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
             UiContext = SynchronizationContext.Current;
             Ui.Init();
+            HtmlView.SetFeatures();
             AppSettings.Load();
             ExtApps.EnsureDefaults();
             FileOps.BeforeChange += PreviewRegistry.ReleaseAll;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate { PreviewTemp.CleanOld(); });
             Application.Run(new MainForm(args));
+            PreviewTemp.CleanMine();
         }
 
         // 화면 스레드에서 실행

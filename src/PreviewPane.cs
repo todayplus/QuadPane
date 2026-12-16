@@ -47,7 +47,12 @@ namespace QuadPane
         readonly Panel header, body;
         readonly PictureBox icon;
         readonly Label lblName, lblInfo;
-        readonly IconButton btnOpen, btnPrev, btnNext, btnFit;
+        readonly IconButton btnOpen, btnPrev, btnNext, btnFit, btnMore;
+        readonly Panel htmlPanel;
+        readonly Label htmlNote;
+        HtmlView html;
+        static bool htmlBroken;
+        string mode = "", lastError;
         readonly ImageView image;
         readonly RichTextBox text;
         readonly PreviewHandlerHost host;
@@ -91,11 +96,13 @@ namespace QuadPane
             btnNext = new IconButton(Ui.G("", "▶"), "다음 쪽");
             btnFit = new IconButton(Ui.G("", "□"), "창에 맞춤 / 실제 크기 (이미지를 두 번 클릭해도 됩니다)");
             btnOpen = new IconButton(Ui.G("", "열기"), "기본 프로그램으로 열기");
+            btnMore = new IconButton(Ui.G("", "…"), "미리보기 방식 · 정보");
+            btnMore.Click += delegate { ShowMoreMenu(); };
             btnPrev.Click += delegate { image.SetPage(image.Page - 1); };
             btnNext.Click += delegate { image.SetPage(image.Page + 1); };
             btnFit.Click += delegate { image.ToggleFit(); };
             btnOpen.Click += delegate { if (item != null) Shell.Open(this, item.Path); };
-            btns.Controls.AddRange(new Control[] { btnPrev, btnNext, btnFit, btnOpen });
+            btns.Controls.AddRange(new Control[] { btnPrev, btnNext, btnFit, btnMore, btnOpen });
 
             Panel texts = new Panel();
             texts.Dock = DockStyle.Fill;
@@ -155,7 +162,20 @@ namespace QuadPane
             message.ForeColor = Ui.SubText;
             message.Padding = new Padding(Ui.S(12));
 
-            body.Controls.AddRange(new Control[] { image, text, host, fallback, message });
+            htmlPanel = new Panel();
+            htmlPanel.Dock = DockStyle.Fill;
+            htmlPanel.BackColor = Color.White;
+            htmlNote = new Label();
+            htmlNote.Dock = DockStyle.Top;
+            htmlNote.AutoSize = false;
+            htmlNote.ForeColor = Ui.SubText;
+            htmlNote.Font = Ui.SmallFont;
+            htmlNote.Padding = new Padding(Ui.S(8), Ui.S(4), Ui.S(8), Ui.S(4));
+            htmlNote.Visible = false;
+            htmlPanel.Controls.Add(htmlNote);
+            htmlPanel.Resize += delegate { LayoutNote(); };
+
+            body.Controls.AddRange(new Control[] { image, text, host, fallback, htmlPanel, message });
             Controls.Add(body);
             Controls.Add(header);
             PreviewRegistry.Add(this);
@@ -307,6 +327,7 @@ namespace QuadPane
                 {
                     object[] a = (object[])o;
                     image.SetImage((Image)a[0], (MemoryStream)a[1]);
+                    mode = "이미지";
                     btnFit.Visible = true;
                     Only(image);
                     UpdateImageInfo();
@@ -329,6 +350,7 @@ namespace QuadPane
                 {
                     text.WordWrap = ext == ".txt" || ext == ".md" || ext == ".log";
                     text.Text = (string)o;
+                    mode = "텍스트";
                     Only(text);
                 }, delegate (Exception ex) { ShowMessage("읽을 수 없습니다.\n" + ex.Message); });
                 return;
@@ -346,7 +368,9 @@ namespace QuadPane
                 return;
             }
 
+            bool own = DocRender.Can(ext) && !htmlBroken;
             Guid? h = AppSettings.UseHandlers ? PreviewHandlerHost.FindHandler(ext) : null;
+            if (own && (h == null || AppSettings.OwnPreview.Contains(ext))) { ShowOwn(it, r, null); return; }
             if (h != null)
             {
                 Guid clsid = h.Value;
@@ -358,16 +382,131 @@ namespace QuadPane
                     Only(host);
                     string err = host.Open(path, clsid);
                     if (r != req) { host.Unload(); return; }
-                    if (err != null) Fallback(it, r, err, true);
-                    else if (HandlerLoaded != null) HandlerLoaded(this, EventArgs.Empty);
+                    if (err != null)
+                    {
+                        lastError = err;
+                        if (own) ShowOwn(it, r, err); else Fallback(it, r, err, true);
+                    }
+                    else
+                    {
+                        mode = "윈도우 미리보기 처리기";
+                        if (HandlerLoaded != null) HandlerLoaded(this, EventArgs.Empty);
+                    }
                 });
                 return;
             }
             Fallback(it, r, null, false);
         }
 
+        // 한글·파워포인트·메일을 직접 HTML로 그려서 보여줌
+        void ShowOwn(FileItem it, int r, string handlerError)
+        {
+            string path = it.Path;
+            string key = PreviewTemp.Key(path, it.Modified, it.Size);
+            ShowMessage("불러오는 중...");
+            Bg(r, delegate ()
+            {
+                DocView v = PreviewTemp.Get(key);
+                if (v == null) { v = DocRender.Make(path); PreviewTemp.Put(key, v); }
+                return v;
+            }, delegate (object o)
+            {
+                DocView v = (DocView)o;
+                if (!EnsureHtml()) { Fallback(it, r, handlerError, handlerError != null); return; }
+                string note = handlerError != null ? "윈도우 미리보기 처리기가 열지 못해 QuadPane이 직접 그렸습니다. (" + handlerError + ")" : v.Note;
+                htmlNote.Text = note ?? "";
+                htmlNote.Visible = !string.IsNullOrEmpty(note);
+                LayoutNote();
+                html.ShowDoc(v);
+                Only(htmlPanel);
+                mode = "QuadPane이 직접 그림";
+                if (v.Pages > 1) lblInfo.Text += " · " + v.Pages + (IsSlides(it.Ext) ? "장" : "쪽");
+            }, delegate (Exception ex)
+            {
+                Program.Log(ex);
+                lastError = ex.Message;
+                Fallback(it, r, handlerError ?? ("문서를 직접 그리지 못해 글자만 보여줍니다. (" + ex.Message + ")"), handlerError != null);
+            });
+        }
+
+        static bool IsSlides(string ext)
+        {
+            string e = (ext ?? "").ToLowerInvariant();
+            return e.StartsWith(".pp") || e.StartsWith(".pot");
+        }
+
+        bool EnsureHtml()
+        {
+            if (html != null) return true;
+            if (htmlBroken) return false;
+            try
+            {
+                html = new HtmlView();
+                html.Dock = DockStyle.Fill;
+                html.Loaded += delegate { if (HandlerLoaded != null) HandlerLoaded(this, EventArgs.Empty); };
+                htmlPanel.Controls.Add(html);
+                html.BringToFront();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Program.Log(ex);
+                htmlBroken = true;
+                html = null;
+                return false;
+            }
+        }
+
+        void LayoutNote()
+        {
+            if (!htmlNote.Visible) return;
+            Size need = TextRenderer.MeasureText(htmlNote.Text, htmlNote.Font, new Size(Math.Max(50, htmlPanel.Width - Ui.S(16)), 0), TextFormatFlags.WordBreak);
+            htmlNote.Height = need.Height + Ui.S(10);
+        }
+
+        void ShowMoreMenu()
+        {
+            ContextMenuStrip m = new ContextMenuStrip();
+            string ext = item != null && !item.IsDir ? (item.Ext ?? "").ToLowerInvariant() : "";
+            bool can = ext.Length > 0 && DocRender.Can(ext);
+            ToolStripMenuItem own = new ToolStripMenuItem(can ? "'" + ext + "' 파일은 QuadPane이 직접 그리기" : "직접 그리기 (한글·파워포인트·메일만)");
+            own.Enabled = can;
+            own.Checked = can && AppSettings.OwnPreview.Contains(ext);
+            own.ToolTipText = "켜면 윈도우 미리보기 처리기가 있어도 QuadPane이 직접 그립니다. 처리기가 느리거나 흐릿하게 나올 때 쓰세요.";
+            own.Click += delegate
+            {
+                if (AppSettings.OwnPreview.Contains(ext)) AppSettings.OwnPreview.Remove(ext); else AppSettings.OwnPreview.Add(ext);
+                AppSettings.Save();
+                if (item != null) ShowItem(item, true);
+            };
+            m.Items.Add(own);
+            m.Items.Add("다시 불러오기", null, delegate { if (item != null) ShowItem(item, true); });
+            m.Items.Add(new ToolStripSeparator());
+            m.Items.Add("미리보기 정보...", null, delegate { ShowInfo(); });
+            m.Closed += delegate { Program.Post(delegate { m.Dispose(); }); };
+            m.Show(btnMore, new Point(0, btnMore.Height));
+        }
+
+        void ShowInfo()
+        {
+            if (item == null) return;
+            string ext = (item.Ext ?? "").ToLowerInvariant();
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            sb.Append("파일: ").Append(item.Name).Append("\n");
+            sb.Append("지금 보이는 방식: ").Append(mode.Length > 0 ? mode : "-").Append("\n\n");
+            Guid? h = PreviewHandlerHost.FindHandler(ext);
+            if (h == null) sb.Append("윈도우 미리보기 처리기: 없음 (이 PC에 '").Append(ext).Append("'용 처리기가 등록되어 있지 않음)\n");
+            else sb.Append("윈도우 미리보기 처리기:\n").Append(PreviewHandlerHost.Describe(h.Value)).Append("\n");
+            if (!AppSettings.UseHandlers) sb.Append("(설정에서 윈도우 미리보기 처리기 사용이 꺼져 있음)\n");
+            if (DocRender.Can(ext)) sb.Append("\nQuadPane 직접 그리기: 지원").Append(AppSettings.OwnPreview.Contains(ext) ? " (이 형식은 항상 직접 그림)" : " (처리기가 없거나 실패하면 직접 그림)").Append("\n");
+            if (!string.IsNullOrEmpty(lastError)) sb.Append("\n마지막 오류: ").Append(lastError).Append("\n");
+            if (htmlBroken) sb.Append("\n문서 보기 창(IE 엔진)을 만들 수 없어 글자만 보여줍니다.\n");
+            Ui.Info(FindForm(), sb.ToString());
+        }
+
         void Fallback(FileItem it, int r, string handlerError, bool fromHandler)
         {
+            mode = "글자만 (직접 읽음)";
             string path = it.Path;
             string ext = (it.Ext ?? "").ToLowerInvariant();
             ShowMessage("불러오는 중...");
@@ -554,10 +693,11 @@ namespace QuadPane
         {
             req++;
             if (host.Loaded) host.Unload();
+            if (html != null) html.Clear();
             released = true;
         }
 
-        public bool HostHasFocus { get { return host.FocusInside(); } }
+        public bool HostHasFocus { get { return host.FocusInside() || (html != null && html.FocusInside()); } }
 
         public void ClearPreview() { ShowItem(null, true); }
 

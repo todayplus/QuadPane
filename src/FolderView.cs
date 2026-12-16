@@ -742,7 +742,27 @@ namespace QuadPane
             viewIndex.Clear();
             for (int i = 0; i < v.Count; i++) viewIndex[v[i].Path] = i;
             try { List.VirtualListSize = v.Count; } catch (Exception ex) { Program.Log(ex); }
+            UpdateListWidth();
             List.Invalidate();
+        }
+
+        // '목록' 보기에서 칸 너비를 가장 긴 이름에 맞춤 (가상 목록은 스스로 재지 못해 이름이 잘림)
+        void UpdateListWidth()
+        {
+            if (viewMode != 2 || !Native.IsWindows || !List.IsHandleCreated) return;
+            try
+            {
+                int max = 0, n = view.Count;
+                int step = Math.Max(1, n / 3000);
+                for (int i = 0; i < n; i += step)
+                {
+                    int w = TextRenderer.MeasureText(view[i].Name, List.Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
+                    if (w > max) max = w;
+                }
+                int width = Math.Max(Ui.S(120), Math.Min(Ui.S(460), max + Ui.S(34)));
+                Native.SendMessage(List.Handle, Native.LVM_SETCOLUMNWIDTH, IntPtr.Zero, (IntPtr)width);
+            }
+            catch (Exception ex) { Program.Log(ex); }
         }
 
         public static int NameCmp(string a, string b)
@@ -973,9 +993,20 @@ namespace QuadPane
             if ((DateTime.Now - lastListUse).TotalSeconds < 4 && Preview.HostHasFocus) List.Focus();
         }
 
+        // 상태줄에 잠깐 띄우는 알림 (메일 저장 결과 등)
+        string notice; DateTime noticeUntil;
+        public void ShowNotice(string s, int seconds)
+        {
+            notice = s;
+            noticeUntil = DateTime.Now.AddSeconds(seconds);
+            stLeft.Text = s;
+        }
+
         void UpdateStatus()
         {
             if (loadError != null) { stLeft.Text = loadError; stRight.Text = ""; return; }
+            if (notice != null && DateTime.Now < noticeUntil) { stLeft.Text = notice; return; }
+            notice = null;
             string s = "항목 " + all.Count.ToString("#,0") + "개";
             if (filter.Length > 0) s += " · 필터 결과 " + view.Count.ToString("#,0") + "개";
             int sc = 0; long sz = 0; bool anyFile = false;
@@ -1067,6 +1098,7 @@ namespace QuadPane
             if (List.View != v) List.View = v;
             List.ApplyImageLists();
             if (old != viewMode) { lvCache = new ListViewItem[view.Count]; }
+            UpdateListWidth();
             List.Invalidate();
         }
 
@@ -1530,6 +1562,7 @@ namespace QuadPane
                 return;
             }
             if (e.Button != MouseButtons.Right) return;
+            if (DateTime.Now < noMenuUntil) return;
             ListViewHitTestInfo h = null;
             try { h = List.HitTest(e.Location); } catch { }
             if (h != null && h.Item != null)
@@ -1564,7 +1597,70 @@ namespace QuadPane
             else ShowBackgroundMenu(List.PointToScreen(new Point(Ui.S(20), Ui.S(30))));
         }
 
-        const int XNewTab = 1, XCopyPath = 2, XRename = 3, XCopyTo = 100, XMoveTo = 200, XApp = 300;
+        const int XNewTab = 1, XCopyPath = 2, XRename = 3, XCopyTo = 100, XMoveTo = 200, XApp = 300, XMail = 400;
+
+        static bool IsMail(string p) { return p.EndsWith(".eml", StringComparison.OrdinalIgnoreCase); }
+
+        List<string> SelectedMails()
+        {
+            List<string> l = new List<string>();
+            foreach (FileItem f in SelectedItems()) if (!f.IsDir && IsMail(f.Path)) l.Add(f.Path);
+            return l;
+        }
+
+        static ShellMenu.Extra MailMenu(int count)
+        {
+            ShellMenu.Extra m = new ShellMenu.Extra(count > 1 ? "메일 " + count + "개 → PDF·첨부 저장" : "메일 → PDF·첨부 저장", 0);
+            m.Children = new List<ShellMenu.Extra>();
+            m.Children.Add(new ShellMenu.Extra("본문 PDF + 첨부 저장", XMail));
+            m.Children.Add(new ShellMenu.Extra("본문 PDF만 저장 (메일 옆)", XMail + 1));
+            m.Children.Add(new ShellMenu.Extra("첨부만 저장 ('" + MailSave.AttDir + "' 폴더)", XMail + 2));
+            return m;
+        }
+
+        static bool mailBusy;
+
+        // 고른 메일마다 본문 PDF는 메일과 같은 폴더에, 첨부는 그 안의 '이메일첨부파일' 폴더에
+        public void SaveMails(bool pdf, bool att)
+        {
+            List<string> mails = SelectedMails();
+            if (mails.Count == 0) return;
+            if (mailBusy) { Ui.Info(FindForm(), "메일을 저장하는 중입니다. 끝난 뒤 다시 해 주세요."); return; }
+            mailBusy = true;
+            string[] arr = mails.ToArray();
+            string here = path;
+            ShowNotice(pdf ? "메일 본문을 PDF로 만드는 중..." : "첨부를 저장하는 중...", 600);
+            Cursor = Cursors.AppStarting;
+            Thread t = new Thread(delegate ()
+            {
+                MailSave.Result r = null; Exception err = null;
+                try
+                {
+                    r = MailSave.Run(arr, pdf, att, delegate (string s) { Program.Post(delegate { if (!IsDisposed) ShowNotice(s + " ...", 600); }); });
+                }
+                catch (Exception ex) { err = ex; Program.Log(ex); }
+                Program.Post(delegate
+                {
+                    mailBusy = false;
+                    if (IsDisposed) return;
+                    Cursor = Cursors.Default;
+                    if (err != null) { ShowNotice("", 0); Ui.Error(FindForm(), "메일을 저장하지 못했습니다.\n" + err.Message); return; }
+                    List<string> dirs = new List<string>(r.Folders);
+                    if (r.FirstAttDir != null) dirs.Add(r.FirstAttDir);
+                    if (r.FirstPdf != null && Same(System.IO.Path.GetDirectoryName(r.FirstPdf), here)) pendingSelect = System.IO.Path.GetFileName(r.FirstPdf);
+                    FileOps.NotifyChanged(dirs.ToArray());
+                    ShowNotice(MailSave.Summary(r), 12);
+                    if (r.Failed.Count > 0)
+                    {
+                        List<string> f = r.Failed.Count > 12 ? r.Failed.GetRange(0, 12) : r.Failed;
+                        Ui.Error(FindForm(), "일부를 저장하지 못했습니다.\n\n" + string.Join("\n", f.ToArray()) + (r.Failed.Count > 12 ? "\n…" : "")
+                            + (pdf && r.Pdf + r.PdfSame == 0 ? "\n\n본문 PDF는 Microsoft Edge로 만듭니다. Edge가 설치되어 있는지 확인해 주세요." : ""));
+                    }
+                });
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
 
         void ShowItemMenu(Point screen)
         {
@@ -1595,6 +1691,8 @@ namespace QuadPane
                     extras.Add(move);
                 }
             }
+            int mails = SelectedMails().Count;
+            if (mails > 0) extras.Add(MailMenu(mails));
             extras.Add(new ShellMenu.Extra("경로 복사", XCopyPath));
             if (sel.Count > 1 && path != PC) extras.Add(new ShellMenu.Extra("이름 일괄 바꾸기... (Ctrl+M)", XRename));
             bool shift = (ModifierKeys & Keys.Shift) != 0;
@@ -1608,6 +1706,7 @@ namespace QuadPane
             if (r == XNewTab && sel.Count > 0) main.OpenNewTab(Pane, sel[0].Path, false);
             else if (r == XCopyPath) CopyPath();
             else if (r == XRename) BatchRename();
+            else if (r >= XMail && r <= XMail + 2) SaveMails(r != XMail + 2, r != XMail + 1);
             else if (r >= XApp && r < XApp + 50 && r - XApp < menuApps.Count) ExtApps.Run(FindForm(), menuApps[r - XApp], SelectedPaths(), path, main.ShowApps);
             else if (r >= XMoveTo && r < XMoveTo + 4) CopyMoveTo(main.PanePath(r - XMoveTo), true);
             else if (r >= XCopyTo && r < XCopyTo + 4) CopyMoveTo(main.PanePath(r - XCopyTo), false);
@@ -1632,6 +1731,14 @@ namespace QuadPane
             m.Items.Add("이름 바꾸기", null, delegate { BeginRename(); });
             m.Items.Add(new ToolStripSeparator());
             AddOtherPaneItems(m.Items, true);
+            if (SelectedMails().Count > 0)
+            {
+                ToolStripMenuItem mm = new ToolStripMenuItem(MailMenu(SelectedMails().Count).Text);
+                mm.DropDownItems.Add("본문 PDF + 첨부 저장", null, delegate { SaveMails(true, true); });
+                mm.DropDownItems.Add("본문 PDF만 저장 (메일 옆)", null, delegate { SaveMails(true, false); });
+                mm.DropDownItems.Add("첨부만 저장 ('" + MailSave.AttDir + "' 폴더)", null, delegate { SaveMails(false, true); });
+                m.Items.Add(mm);
+            }
             m.Items.Add("경로 복사", null, delegate { CopyPath(); });
             m.Items.Add("속성", null, delegate { ShowProperties(); });
             ShowAndDispose(m, screen);
@@ -1785,6 +1892,8 @@ namespace QuadPane
             d.SetFileDropList(sc);
             try { List.DoDragDrop(d, DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link); }
             catch (Exception ex) { Program.Log(ex); }
+            // 오른쪽 단추로 끌었으면 놓을 때 나오는 오른쪽 메뉴를 띄우지 않음
+            if (e.Button == MouseButtons.Right) noMenuUntil = DateTime.Now.AddMilliseconds(500);
             SetDropHi(-1);
             UpdatePreview(false);
         }
@@ -1799,7 +1908,17 @@ namespace QuadPane
             catch { return null; }
         }
 
-        static DragDropEffects DropEffect(DragEventArgs e, string[] files, string target)
+        // 끄는 동안 오른쪽 단추가 눌려 있었는지 (놓는 순간에는 단추가 이미 떨어져 있어 끄는 동안 기억해 둠)
+        static bool dragRight;
+        DateTime noMenuUntil;
+
+        public static bool RightDrag(int keyState)
+        {
+            if ((keyState & 3) != 0) dragRight = (keyState & 2) != 0;
+            return dragRight;
+        }
+
+        public static DragDropEffects DropEffect(DragEventArgs e, string[] files, string target)
         {
             if (files == null || files.Length == 0 || target == null || target == PC) return DragDropEffects.None;
             bool sameFolder = true;
@@ -1810,9 +1929,10 @@ namespace QuadPane
                 if (!Same((System.IO.Path.GetDirectoryName(f) ?? "").TrimEnd('\\'), target.TrimEnd('\\'))) sameFolder = false;
             }
             bool ctrl = (e.KeyState & 8) != 0, shift = (e.KeyState & 4) != 0;
+            bool right = RightDrag(e.KeyState);
             DragDropEffects eff;
             if (ctrl) eff = DragDropEffects.Copy;
-            else if (shift) eff = DragDropEffects.Move;
+            else if (shift || right) eff = DragDropEffects.Move;   // 오른쪽 단추로 끌어 놓으면 항상 이동
             else
             {
                 string r1 = System.IO.Path.GetPathRoot(files[0]) ?? "", r2 = System.IO.Path.GetPathRoot(target) ?? "";
