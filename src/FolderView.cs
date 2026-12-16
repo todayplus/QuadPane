@@ -1650,6 +1650,15 @@ namespace QuadPane
                     if (r.FirstPdf != null && Same(System.IO.Path.GetDirectoryName(r.FirstPdf), here)) pendingSelect = System.IO.Path.GetFileName(r.FirstPdf);
                     FileOps.NotifyChanged(dirs.ToArray());
                     ShowNotice(MailSave.Summary(r), 12);
+                    if (r.Simple > 0)
+                    {
+                        string d = r.Diag ?? "";
+                        if (d.Length > 700) d = d.Substring(0, 700) + "…";
+                        Ui.Info(FindForm(), "Microsoft Edge로 본문 PDF를 만들지 못해 " + r.Simple + "개는 간이 PDF로 저장했습니다.\n"
+                            + "(머리 정보·본문 글자·본문 그림을 그림으로 담은 PDF라 글자 검색·복사는 되지 않습니다)\n\n"
+                            + "Edge가 실패한 까닭:\n" + (d.Length > 0 ? d : "(알 수 없음)") + "\n\n"
+                            + "이 창 내용을 알려 주시면 고칠 수 있습니다. 고친 뒤 간이 PDF를 지우고 다시 저장하면 일반 PDF로 만들어집니다.");
+                    }
                     if (r.Failed.Count > 0)
                     {
                         List<string> f = r.Failed.Count > 12 ? r.Failed.GetRange(0, 12) : r.Failed;

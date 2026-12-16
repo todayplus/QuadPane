@@ -927,7 +927,8 @@ namespace QuadPane
 
         public class Result
         {
-            public int Pdf, PdfSame, Att, AttSame, Mails;
+            public int Pdf, PdfSame, Att, AttSame, Mails, Simple;
+            public string Diag;   // Edge로 못 만든 까닭 (간이 PDF로 대신했을 때)
             public List<string> Failed = new List<string>();
             public List<string> Folders = new List<string>();
             public string FirstPdf, FirstAttDir;
@@ -936,9 +937,9 @@ namespace QuadPane
         public static Result Run(string[] emls, bool pdf, bool att, Action<string> progress)
         {
             Result r = new Result();
-            string browser = pdf ? HtmlPdf.FindBrowser() : null;
-            if (pdf && browser == null) r.Failed.Add("PDF를 만들 Microsoft Edge(또는 Chrome)를 찾지 못했습니다");
-            string profile = null;
+            List<string> browsers = pdf ? HtmlPdf.FindBrowsers() : new List<string>();
+            Dictionary<string, string> profiles = new Dictionary<string, string>();
+            bool browserBroken = false;   // 한 번 다 실패하면 이번 묶음은 바로 간이 PDF로
             try
             {
                 for (int i = 0; i < emls.Length; i++)
@@ -952,7 +953,7 @@ namespace QuadPane
                     r.Mails++;
                     string dir = Path.GetDirectoryName(eml);
                     if (!r.Folders.Contains(dir)) r.Folders.Add(dir);
-                    if (pdf && browser != null)
+                    if (pdf)
                     {
                         try
                         {
@@ -963,9 +964,15 @@ namespace QuadPane
                             if (had != null) { r.PdfSame++; if (r.FirstPdf == null) r.FirstPdf = had; }
                             else
                             {
-                                if (profile == null) profile = HtmlPdf.NewProfile();
                                 string target = UniqueNew(dir, baseName + ".pdf");
-                                HtmlPdf.Make(browser, profile, MailHtml.Build(m, true), target, hash);
+                                string diag = null;
+                                bool ok = !browserBroken && HtmlPdf.Make(browsers, profiles, MailHtml.Build(m, true), target, hash, out diag);
+                                if (!ok)
+                                {
+                                    if (!browserBroken) { browserBroken = true; r.Diag = diag; }
+                                    SimplePdf.Make(m, target, hash);
+                                    r.Simple++;
+                                }
                                 r.Pdf++;
                                 if (r.FirstPdf == null) r.FirstPdf = target;
                             }
@@ -992,7 +999,7 @@ namespace QuadPane
                     }
                 }
             }
-            finally { if (profile != null) HtmlPdf.DeleteProfile(profile); }
+            finally { foreach (string pr in profiles.Values) HtmlPdf.DeleteProfile(pr); }
             return r;
         }
 
@@ -1054,7 +1061,7 @@ namespace QuadPane
         public static string Summary(Result r)
         {
             List<string> parts = new List<string>();
-            if (r.Pdf + r.PdfSame > 0) parts.Add("본문 PDF " + (r.Pdf + r.PdfSame) + "개" + (r.PdfSame > 0 ? " (" + r.PdfSame + "개는 이미 있음)" : ""));
+            if (r.Pdf + r.PdfSame > 0) parts.Add("본문 PDF " + (r.Pdf + r.PdfSame) + "개" + (r.PdfSame > 0 ? " (" + r.PdfSame + "개는 이미 있음)" : "") + (r.Simple > 0 ? " (" + r.Simple + "개는 간이 PDF)" : ""));
             if (r.Att + r.AttSame > 0) parts.Add("첨부 " + (r.Att + r.AttSame) + "개 → '" + AttDir + "' 폴더" + (r.AttSame > 0 ? " (" + r.AttSame + "개는 이미 있음)" : ""));
             if (parts.Count == 0 && r.Failed.Count == 0) parts.Add("저장할 첨부가 없습니다");
             return string.Join(" · ", parts.ToArray());
@@ -1066,6 +1073,28 @@ namespace QuadPane
     {
         public static string FindBrowser()
         {
+            List<string> l = FindBrowsers();
+            return l.Count > 0 ? l[0] : null;
+        }
+
+        // Edge, Chrome 순서 (있는 것만)
+        public static List<string> ForceBrowsers;   // 시험용
+
+        public static List<string> FindBrowsers()
+        {
+            if (ForceBrowsers != null) return new List<string>(ForceBrowsers);
+            List<string> found = new List<string>();
+            foreach (string want in new string[] { "msedge.exe", "chrome.exe" })
+            {
+                string p = FindOne(want);
+                if (p != null && !found.Exists(delegate (string x) { return string.Equals(x, p, StringComparison.OrdinalIgnoreCase); })) found.Add(p);
+            }
+            if (!Native.IsWindows && found.Count == 0) { string p = FindOne(""); if (p != null) found.Add(p); }
+            return found;
+        }
+
+        static string FindOne(string only)
+        {
             if (!Native.IsWindows)
             {
                 foreach (string p in new string[] { "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/microsoft-edge" })
@@ -1073,7 +1102,7 @@ namespace QuadPane
                 return null;
             }
             List<string> c = new List<string>();
-            foreach (string exe in new string[] { "msedge.exe", "chrome.exe" })
+            foreach (string exe in new string[] { only })
             {
                 foreach (RegistryKey root in new RegistryKey[] { Registry.LocalMachine, Registry.CurrentUser })
                 {
@@ -1121,54 +1150,121 @@ namespace QuadPane
             }
         }
 
-        public static void Make(string browser, string profile, string html, string target, string id)
+        // 성공한 (브라우저, 방식)을 기억해 다음 메일부터 먼저 씀
+        static string goodBrowser, goodMode;
+        static readonly string[] Modes = { "--headless", "--headless=old" };
+
+        // 브라우저 여러 개·방식 여러 개를 차례로 시도. 실패하면 false와 원인(diag)
+        public static bool Make(List<string> browsers, Dictionary<string, string> profiles, string html, string target, string id, out string diag)
         {
+            diag = "";
+            if (browsers.Count == 0) { diag = "Microsoft Edge·Chrome을 찾지 못함"; return false; }
             string work = Path.Combine(Path.GetTempPath(), "QuadPane", "mailpdf-" + Process.GetCurrentProcess().Id);
             Directory.CreateDirectory(work);
             string stamp = DateTime.Now.Ticks.ToString(CultureInfo.InvariantCulture);
             string htmlPath = Path.Combine(work, stamp + ".html"), pdfPath = Path.Combine(work, stamp + ".pdf");
+            List<string[]> tries = new List<string[]>();
+            if (goodBrowser != null && browsers.Contains(goodBrowser)) tries.Add(new string[] { goodBrowser, goodMode });
+            foreach (string br in browsers) foreach (string md in Modes)
+                    if (!(br == goodBrowser && md == goodMode && browsers.Contains(goodBrowser))) tries.Add(new string[] { br, md });
+            StringBuilder why = new StringBuilder();
             try
             {
                 File.WriteAllText(htmlPath, html, new UTF8Encoding(false));
-                string url = new Uri(htmlPath).AbsoluteUri;
-                StringBuilder a = new StringBuilder();
-                a.Append("--headless --disable-gpu --no-first-run --no-default-browser-check --disable-extensions --disable-sync --disable-default-apps");
-                a.Append(" --disable-background-networking --disable-component-update --mute-audio");
-                if (!Native.IsWindows) a.Append(" --no-sandbox");
-                a.Append(" --user-data-dir=").Append(Quote(profile));
-                a.Append(" --no-pdf-header-footer --print-to-pdf-no-header");
-                a.Append(" --print-to-pdf=").Append(Quote(pdfPath));
-                a.Append(' ').Append(Quote(url));
-                ProcessStartInfo psi = new ProcessStartInfo(browser, a.ToString());
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.WindowStyle = ProcessWindowStyle.Hidden;
-                psi.RedirectStandardError = false;
-                psi.RedirectStandardOutput = false;
-                using (Process p = Process.Start(psi))
+                foreach (string[] t in tries)
                 {
-                    if (!p.WaitForExit(90000))
+                    string prof;
+                    if (!profiles.TryGetValue(t[0], out prof)) { prof = NewProfile(); profiles[t[0]] = prof; }
+                    string d;
+                    if (TryPrint(t[0], prof, t[1], htmlPath, pdfPath, out d))
                     {
-                        try { p.Kill(); } catch { }
-                        throw new TimeoutException("PDF 만들기가 90초 안에 끝나지 않았습니다");
+                        byte[] b = File.ReadAllBytes(pdfPath);
+                        b = StampId(b, id);
+                        string tmp = target + ".qptmp";
+                        File.WriteAllBytes(tmp, b);
+                        if (File.Exists(target)) File.Delete(target);
+                        File.Move(tmp, target);
+                        goodBrowser = t[0]; goodMode = t[1];
+                        return true;
                     }
+                    if (why.Length > 0) why.Append(" / ");
+                    why.Append(Path.GetFileName(t[0])).Append(' ').Append(t[1]).Append(": ").Append(d);
+                    try { File.Delete(pdfPath); } catch { }
                 }
-                // 브라우저가 파일을 다 쓸 때까지 잠깐 기다림
-                for (int i = 0; i < 20 && !(File.Exists(pdfPath) && new FileInfo(pdfPath).Length > 0); i++) System.Threading.Thread.Sleep(150);
-                if (!File.Exists(pdfPath) || new FileInfo(pdfPath).Length < 100) throw new IOException("브라우저가 PDF를 만들지 못했습니다");
-                byte[] b = File.ReadAllBytes(pdfPath);
-                if (b.Length < 5 || b[0] != '%' || b[1] != 'P' || b[2] != 'D' || b[3] != 'F') throw new IOException("만들어진 파일이 PDF가 아닙니다");
-                b = StampId(b, id);
-                string tmp = target + ".qptmp";
-                File.WriteAllBytes(tmp, b);
-                if (File.Exists(target)) File.Delete(target);
-                File.Move(tmp, target);
             }
             finally
             {
                 try { File.Delete(htmlPath); } catch { }
                 try { File.Delete(pdfPath); } catch { }
             }
+            diag = why.ToString();
+            return false;
+        }
+
+        static bool TryPrint(string browser, string profile, string mode, string htmlPath, string pdfPath, out string diag)
+        {
+            string url = new Uri(htmlPath).AbsoluteUri;
+            StringBuilder a = new StringBuilder();
+            a.Append(mode).Append(" --disable-gpu --no-first-run --no-default-browser-check --disable-extensions --disable-sync --disable-default-apps");
+            a.Append(" --disable-background-networking --disable-component-update --mute-audio --enable-logging=stderr --log-level=2");
+            if (!Native.IsWindows) a.Append(" --no-sandbox");
+            a.Append(" --user-data-dir=").Append(Quote(profile));
+            a.Append(" --no-pdf-header-footer --print-to-pdf-no-header");
+            // 새 창 없는 모드는 출력 경로에 '\\'를 쓰면 파일을 만들지 않음 — '/'로 넘김
+            a.Append(" --print-to-pdf=").Append(Quote(pdfPath.Replace('\\', '/')));
+            a.Append(' ').Append(Quote(url));
+            ProcessStartInfo psi = new ProcessStartInfo(browser, a.ToString());
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.WindowStyle = ProcessWindowStyle.Hidden;
+            psi.RedirectStandardError = true;
+            psi.RedirectStandardOutput = true;
+            StringBuilder log = new StringBuilder();
+            DataReceivedEventHandler grab = delegate (object s, DataReceivedEventArgs e)
+            {
+                if (e.Data == null) return;
+                lock (log) { if (log.Length < 20000) log.Append(e.Data).Append('\n'); }
+            };
+            int code = -1;
+            bool timeout = false;
+            try
+            {
+                using (Process p = Process.Start(psi))
+                {
+                    p.ErrorDataReceived += grab;
+                    p.OutputDataReceived += grab;
+                    p.BeginErrorReadLine();
+                    p.BeginOutputReadLine();
+                    if (!p.WaitForExit(90000)) { timeout = true; try { p.Kill(); } catch { } }
+                    else code = p.ExitCode;
+                }
+            }
+            catch (Exception ex) { diag = "실행 못 함 (" + ex.Message + ")"; return false; }
+            // 브라우저가 파일을 다 쓸 때까지 잠깐 기다림
+            for (int i = 0; i < 40 && !(File.Exists(pdfPath) && new FileInfo(pdfPath).Length > 0); i++) System.Threading.Thread.Sleep(150);
+            if (File.Exists(pdfPath) && new FileInfo(pdfPath).Length >= 100)
+            {
+                byte[] head = new byte[4];
+                using (FileStream fs = File.OpenRead(pdfPath)) fs.Read(head, 0, 4);
+                if (head[0] == '%' && head[1] == 'P' && head[2] == 'D' && head[3] == 'F') { diag = ""; return true; }
+                diag = "PDF가 아닌 파일이 만들어짐";
+                return false;
+            }
+            string l;
+            lock (log) l = log.ToString();
+            // 로그에서 오류 줄만 골라 짧게
+            List<string> keep = new List<string>();
+            foreach (string line in l.Split('\n'))
+            {
+                string x = line.Trim();
+                if (x.Length == 0) continue;
+                if (x.IndexOf("ERROR", StringComparison.OrdinalIgnoreCase) >= 0 || x.IndexOf("FATAL", StringComparison.OrdinalIgnoreCase) >= 0 || x.IndexOf("pdf", StringComparison.OrdinalIgnoreCase) >= 0 || keep.Count == 0)
+                    keep.Add(x.Length > 160 ? x.Substring(0, 160) + "…" : x);
+            }
+            if (keep.Count > 3) keep = keep.GetRange(keep.Count - 3, 3);
+            diag = (timeout ? "90초 안에 끝나지 않음" : "끝남(코드 " + code + "), PDF 없음") + (keep.Count > 0 ? " — " + string.Join(" | ", keep.ToArray()) : "");
+            Program.Log(new IOException("메일 PDF: " + Path.GetFileName(browser) + " " + mode + " → " + diag + "\n" + (l.Length > 4000 ? l.Substring(l.Length - 4000) : l)));
+            return false;
         }
 
         static string Quote(string s) { return "\"" + s.Replace("\"", "\\\"") + "\""; }
@@ -1213,6 +1309,272 @@ namespace QuadPane
                 MatchCollection ms = Regex.Matches(s, @"/ID\s*\[\s*<([0-9A-Fa-f]+)>");
                 return ms.Count > 0 ? ms[ms.Count - 1].Groups[1].Value.ToUpperInvariant() : "";
             }
+        }
+    }
+
+    // Edge·Chrome으로 PDF를 못 만들 때: 머리 정보와 본문 글자·본문 그림을 A4 그림으로 그려 PDF로 (글자 검색은 안 됨)
+    static class SimplePdf
+    {
+        const float Dpi = 150f;
+        const int PW = 1240, PH = 1754, ML = 83, MR = 83, MT = 89, MB = 89;
+
+        public static void Make(MailMessage m, string target, string id)
+        {
+            List<byte[]> pages = Render(m);
+            byte[] pdf = Write(pages, m.Subject, id);
+            string tmp = target + ".qptmp";
+            File.WriteAllBytes(tmp, pdf);
+            if (File.Exists(target)) File.Delete(target);
+            File.Move(tmp, target);
+        }
+
+        class Ctx
+        {
+            public List<byte[]> Pages = new List<byte[]>();
+            public System.Drawing.Bitmap Bmp;
+            public System.Drawing.Graphics G;
+            public float Y;
+        }
+
+        static void NewPage(Ctx c)
+        {
+            Flush(c);
+            c.Bmp = new System.Drawing.Bitmap(PW, PH, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+            c.Bmp.SetResolution(Dpi, Dpi);
+            c.G = System.Drawing.Graphics.FromImage(c.Bmp);
+            c.G.Clear(System.Drawing.Color.White);
+            c.G.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            c.G.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            c.G.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            c.Y = MT;
+        }
+
+        static void Flush(Ctx c)
+        {
+            if (c.Bmp == null) return;
+            c.G.Dispose();
+            System.Drawing.Imaging.ImageCodecInfo jpg = null;
+            foreach (System.Drawing.Imaging.ImageCodecInfo ci in System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders()) if (ci.MimeType == "image/jpeg") jpg = ci;
+            using (MemoryStream ms = new MemoryStream())
+            {
+                System.Drawing.Imaging.EncoderParameters ep = new System.Drawing.Imaging.EncoderParameters(1);
+                ep.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 85L);
+                c.Bmp.Save(ms, jpg, ep);
+                c.Pages.Add(ms.ToArray());
+            }
+            c.Bmp.Dispose();
+            c.Bmp = null; c.G = null;
+        }
+
+        static void Need(Ctx c, float h)
+        {
+            if (c.Y + h > PH - MB && c.Y > MT + 1) NewPage(c);
+        }
+
+        static readonly System.Drawing.StringFormat Fmt = MakeFmt();
+        static System.Drawing.StringFormat MakeFmt()
+        {
+            System.Drawing.StringFormat f = (System.Drawing.StringFormat)System.Drawing.StringFormat.GenericTypographic.Clone();
+            f.FormatFlags |= System.Drawing.StringFormatFlags.MeasureTrailingSpaces | System.Drawing.StringFormatFlags.NoWrap;
+            return f;
+        }
+
+        static float W(System.Drawing.Graphics g, string s, System.Drawing.Font f)
+        {
+            return s.Length == 0 ? 0 : g.MeasureString(s, f, new System.Drawing.PointF(0, 0), Fmt).Width;
+        }
+
+        // 너비에 맞춰 줄 나누기 (빈칸에서 먼저, 안 되면 글자 단위)
+        static List<string> Wrap(System.Drawing.Graphics g, string text, System.Drawing.Font f, float width)
+        {
+            List<string> lines = new List<string>();
+            string rest = text.Replace("\t", "    ");
+            if (rest.Length == 0) { lines.Add(""); return lines; }
+            while (rest.Length > 0)
+            {
+                if (W(g, rest, f) <= width) { lines.Add(rest); break; }
+                int lo = 1, hi = rest.Length;
+                while (lo < hi)
+                {
+                    int mid = (lo + hi + 1) / 2;
+                    if (W(g, rest.Substring(0, mid), f) <= width) lo = mid; else hi = mid - 1;
+                }
+                int cut = lo;
+                int sp = rest.LastIndexOf(' ', Math.Max(0, cut - 1), Math.Max(1, cut));
+                if (sp > cut / 3 && sp > 0) cut = sp + 1;
+                lines.Add(rest.Substring(0, cut).TrimEnd());
+                rest = rest.Substring(cut).TrimStart(' ');
+            }
+            return lines;
+        }
+
+        static void Text(Ctx c, string text, System.Drawing.Font f, System.Drawing.Color col, float x, float width, float lineGap)
+        {
+            float lh = f.GetHeight(c.G) * lineGap;
+            using (System.Drawing.SolidBrush br = new System.Drawing.SolidBrush(col))
+                foreach (string line in Wrap(c.G, text, f, width))
+                {
+                    Need(c, lh);
+                    c.G.DrawString(line, f, br, x, c.Y, Fmt);
+                    c.Y += lh;
+                }
+        }
+
+        static List<byte[]> Render(MailMessage m)
+        {
+            Ctx c = new Ctx();
+            NewPage(c);
+            string face = "Malgun Gothic";
+            using (System.Drawing.Font title = new System.Drawing.Font(face, 15f, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point))
+            using (System.Drawing.Font label = new System.Drawing.Font(face, 9.5f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point))
+            using (System.Drawing.Font body = new System.Drawing.Font(face, 10.5f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point))
+            using (System.Drawing.Font note = new System.Drawing.Font(face, 8.5f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point))
+            {
+                float cw = PW - ML - MR;
+                System.Drawing.Color ink = System.Drawing.Color.FromArgb(17, 17, 17), sub = System.Drawing.Color.FromArgb(91, 107, 120);
+                Text(c, m.Subject.Length > 0 ? m.Subject : "(제목 없음)", title, ink, ML, cw, 1.15f);
+                c.Y += 10;
+                List<string> at = new List<string>();
+                foreach (MailAttachment a in m.Files) at.Add(a.Name + " (" + Ui.Size(a.Data.Length) + ")");
+                string[,] rows = { { "보낸 사람", m.From }, { "받는 사람", m.To }, { "참조", m.Cc }, { "날짜", m.DateText() }, { "첨부", string.Join(", ", at.ToArray()) } };
+                float lw = 150;
+                for (int i = 0; i < rows.GetLength(0); i++)
+                {
+                    if (string.IsNullOrEmpty(rows[i, 1])) continue;
+                    float y0 = c.Y;
+                    using (System.Drawing.SolidBrush br = new System.Drawing.SolidBrush(sub)) { Need(c, label.GetHeight(c.G)); y0 = c.Y; c.G.DrawString(rows[i, 0], label, br, ML, c.Y, Fmt); }
+                    c.Y = y0;
+                    Text(c, rows[i, 1], label, ink, ML + lw, cw - lw, 1.3f);
+                }
+                c.Y += 12;
+                Need(c, 8);
+                using (System.Drawing.SolidBrush line = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(31, 59, 77))) c.G.FillRectangle(line, ML, c.Y, cw, 4);
+                c.Y += 30;
+
+                // 본문: HTML은 글자와 본문 그림 순서대로
+                List<MailAttachment> pics = new List<MailAttachment>();
+                string text = BodyText(m, pics);
+                foreach (string para in text.Split('\n'))
+                {
+                    int k = para.IndexOf('\u0001');
+                    if (k >= 0)
+                    {
+                        int e = para.IndexOf('\u0001', k + 1);
+                        int idx;
+                        if (e > k && int.TryParse(para.Substring(k + 1, e - k - 1), out idx) && idx < pics.Count) { Picture(c, pics[idx], cw); continue; }
+                    }
+                    Text(c, para, body, ink, ML, cw, 1.45f);
+                }
+                c.Y += 20;
+                Text(c, "※ Microsoft Edge로 PDF를 만들지 못해 4분할 탐색기가 간이 PDF로 저장했습니다 (글자 검색 안 됨).", note, sub, ML, cw, 1.3f);
+            }
+            Flush(c);
+            return c.Pages;
+        }
+
+        static void Picture(Ctx c, MailAttachment a, float cw)
+        {
+            try
+            {
+                using (MemoryStream ms = new MemoryStream(a.Data))
+                using (System.Drawing.Image img = System.Drawing.Image.FromStream(ms))
+                {
+                    float w = img.Width * Dpi / 96f, h = img.Height * Dpi / 96f;
+                    float maxH = PH - MT - MB;
+                    float k = Math.Min(1f, Math.Min(cw / Math.Max(1f, w), maxH / Math.Max(1f, h)));
+                    w *= k; h *= k;
+                    Need(c, h + 8);
+                    c.G.DrawImage(img, ML, c.Y, w, h);
+                    c.Y += h + 8;
+                }
+            }
+            catch { }
+        }
+
+        // HTML → 글자 (본문 그림은 \u0001번호\u0001 표시)
+        static string BodyText(MailMessage m, List<MailAttachment> pics)
+        {
+            if (m.Html == null) return (m.Text ?? "").Replace("\r\n", "\n").Replace('\r', '\n');
+            string h = m.Html;
+            try
+            {
+                TimeSpan to = TimeSpan.FromSeconds(4);
+                RegexOptions o = RegexOptions.IgnoreCase | RegexOptions.Singleline;
+                h = Regex.Replace(h, @"<(style|script|head|title|noscript|xml)\b[^>]*>.*?</\1\s*>", "", o, to);
+                h = Regex.Replace(h, @"<!--.*?-->", "", o, to);
+                h = Regex.Replace(h, @"<img\b[^>]*>", delegate (Match im)
+                {
+                    Match src = Regex.Match(im.Value, @"src\s*=\s*[""']?cid:([^""'\s>]+)", RegexOptions.IgnoreCase);
+                    if (!src.Success) return "";
+                    string key = src.Groups[1].Value;
+                    try { key = Uri.UnescapeDataString(key); } catch { }
+                    key = key.Trim('<', '>');
+                    foreach (MailAttachment a in m.Attachments)
+                        if (a.ContentId.Length > 0 && string.Equals(a.ContentId, key, StringComparison.OrdinalIgnoreCase))
+                        {
+                            pics.Add(a);
+                            return "\n\u0001" + (pics.Count - 1) + "\u0001\n";
+                        }
+                    return "";
+                }, o, to);
+                h = Regex.Replace(h, @"<li\b[^>]*>", "\n• ", o, to);
+                h = Regex.Replace(h, @"<(br|hr)\b[^>]*>|</(p|div|tr|li|h[1-6]|table|blockquote|pre)\s*>", "\n", o, to);
+                h = Regex.Replace(h, @"</t[dh]\s*>", "  ", o, to);
+                h = Regex.Replace(h, @"<[^>]*>", "", o, to);
+            }
+            catch (RegexMatchTimeoutException) { h = Regex.Replace(m.Html, "<[^>]*>", " "); }
+            h = System.Net.WebUtility.HtmlDecode(h).Replace("\r\n", "\n").Replace('\r', '\n').Replace(' ', ' ');
+            StringBuilder sb = new StringBuilder();
+            int blank = 0;
+            foreach (string line0 in h.Split('\n'))
+            {
+                string line = Regex.Replace(line0, @"[ \t]+", " ").Trim();
+                if (line.Length == 0) { if (++blank > 1) continue; }
+                else blank = 0;
+                sb.Append(line).Append('\n');
+            }
+            return sb.ToString().Trim('\n');
+        }
+
+        static byte[] Write(List<byte[]> pages, string title, string id)
+        {
+            MemoryStream ms = new MemoryStream();
+            List<long> offs = new List<long>();
+            Encoding l1 = Encoding.GetEncoding(28591);
+            Action<string> put = delegate (string t) { byte[] b = l1.GetBytes(t); ms.Write(b, 0, b.Length); };
+            put("%PDF-1.4\n%âãÏÓ\n");
+            int n = pages.Count;
+            int objs = 3 + n * 3;
+            for (int i = 0; i <= objs; i++) offs.Add(0);
+            offs[1] = ms.Position; put("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+            StringBuilder kids = new StringBuilder();
+            for (int i = 0; i < n; i++) kids.Append(4 + i * 3).Append(" 0 R ");
+            offs[2] = ms.Position; put("2 0 obj\n<< /Type /Pages /Kids [" + kids + "] /Count " + n + " >>\nendobj\n");
+            StringBuilder hex = new StringBuilder("FEFF");
+            foreach (char ch in title ?? "") hex.Append(((int)ch).ToString("X4"));
+            offs[3] = ms.Position; put("3 0 obj\n<< /Title <" + hex + "> /Producer (QuadPane) >>\nendobj\n");
+            const string content = "q 595.28 0 0 841.89 0 0 cm /Im0 Do Q";
+            for (int i = 0; i < n; i++)
+            {
+                int po = 4 + i * 3, co = po + 1, io = po + 2;
+                offs[po] = ms.Position;
+                put(po + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /XObject << /Im0 " + io + " 0 R >> >> /Contents " + co + " 0 R >>\nendobj\n");
+                offs[co] = ms.Position;
+                put(co + " 0 obj\n<< /Length " + content.Length + " >>\nstream\n" + content + "\nendstream\nendobj\n");
+                offs[io] = ms.Position;
+                put(io + " 0 obj\n<< /Type /XObject /Subtype /Image /Width " + PW + " /Height " + PH + " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + pages[i].Length + " >>\nstream\n");
+                ms.Write(pages[i], 0, pages[i].Length);
+                put("\nendstream\nendobj\n");
+            }
+            long xref = ms.Position;
+            StringBuilder x = new StringBuilder();
+            x.Append("xref\n0 ").Append(objs + 1).Append("\n0000000000 65535 f \n");
+            for (int i = 1; i <= objs; i++) x.Append(offs[i].ToString("D10")).Append(" 00000 n \n");
+            x.Append("trailer\n<< /Size ").Append(objs + 1).Append(" /Root 1 0 R /Info 3 0 R");
+            if (!string.IsNullOrEmpty(id)) x.Append(" /ID [<").Append(id).Append("> <").Append(id).Append(">]");
+            x.Append(" >>\nstartxref\n").Append(xref).Append("\n%%EOF\n");
+            put(x.ToString());
+            return ms.ToArray();
         }
     }
 }
