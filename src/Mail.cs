@@ -638,15 +638,21 @@ namespace QuadPane
         // ---------- 파일 이름 ----------
         public static string SafeFileName(string n)
         {
+            string s = CleanName(n);
+            if (s.Length > 180) s = s.Substring(s.Length - 180);
+            return s;
+        }
+
+        // 파일 이름에 못 쓰는 글자만 바꿈 (길이는 그대로)
+        public static string CleanName(string n)
+        {
             StringBuilder sb = new StringBuilder();
             foreach (char c in n ?? "")
             {
                 if (c < 32 || c == 127 || c == '‎' || c == '‏' || (c >= '‪' && c <= '‮') || (c >= '⁦' && c <= '⁩')) continue;
                 sb.Append("\\/:*?\"<>|".IndexOf(c) >= 0 ? '_' : c);
             }
-            string s = sb.ToString().Trim().Trim('.').Trim();
-            if (s.Length > 180) s = s.Substring(s.Length - 180);
-            return s;
+            return sb.ToString().Trim().Trim('.').Trim();
         }
 
         static readonly Dictionary<string, string> MimeExt = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -927,6 +933,7 @@ namespace QuadPane
 
         public class Result
         {
+            public bool PathTooLong;   // 경로가 너무 길어 못 한 것이 있음
             public int Pdf, PdfSame, Att, AttSame, Mails, Simple;
             public string Diag;   // Edge로 못 만든 까닭 (간이 PDF로 대신했을 때)
             public List<string> Failed = new List<string>();
@@ -958,13 +965,20 @@ namespace QuadPane
                         try
                         {
                             string hash = m.ContentHash();
-                            string baseName = Mime.SafeFileName(Path.GetFileNameWithoutExtension(eml));
+                            string stem = Path.GetFileNameWithoutExtension(eml);
+                            string baseName = Mime.CleanName(stem);
                             if (baseName.Length == 0) baseName = "메일";
                             string had = Reuse(dir, baseName, hash);
+                            if (had == null)
+                            {
+                                // 1.3.2까지의 이름(180자 넘으면 뒤쪽만 남김)으로 만든 PDF도 찾음
+                                string legacy = Mime.SafeFileName(stem);
+                                if (legacy.Length > 0 && legacy != baseName) had = Reuse(dir, legacy, hash);
+                            }
                             if (had != null) { r.PdfSame++; if (r.FirstPdf == null) r.FirstPdf = had; }
                             else
                             {
-                                string target = UniqueNew(dir, baseName + ".pdf");
+                                string target = UniqueNew(dir, baseName, ".pdf");
                                 string diag = null;
                                 bool ok = !browserBroken && HtmlPdf.Make(browsers, profiles, MailHtml.Build(m, true), target, hash, out diag);
                                 if (!ok)
@@ -977,6 +991,7 @@ namespace QuadPane
                                 if (r.FirstPdf == null) r.FirstPdf = target;
                             }
                         }
+                        catch (PathTooLongException ex) { Program.Log(ex); r.PathTooLong = true; r.Failed.Add(name + ": 본문 PDF (" + LongPathText(dir, ex) + ")"); }
                         catch (Exception ex) { Program.Log(ex); r.Failed.Add(name + ": 본문 PDF (" + ex.Message + ")"); }
                     }
                     if (att)
@@ -988,12 +1003,14 @@ namespace QuadPane
                         {
                             try
                             {
+                                if (ad.Length > 240) throw new PathTooLongException();
                                 Directory.CreateDirectory(ad);
                                 bool same;
                                 SaveUnique(ad, a.Name, a.Data, out same);
                                 if (same) r.AttSame++; else r.Att++;
                                 if (r.FirstAttDir == null) r.FirstAttDir = ad;
                             }
+                            catch (PathTooLongException ex) { Program.Log(ex); r.PathTooLong = true; r.Failed.Add(name + ": " + a.Name + " (" + LongPathText(ad, ex) + ")"); }
                             catch (Exception ex) { Program.Log(ex); r.Failed.Add(name + ": " + a.Name + " (" + ex.Message + ")"); }
                         }
                     }
@@ -1003,24 +1020,73 @@ namespace QuadPane
             return r;
         }
 
+        // ---------- 긴 경로 ----------
+        // 윈도우·.NET은 '폴더 경로 + 파일 이름'이 260자를 넘으면 파일을 만들지 못함 (끝 문자 포함 → 259자까지)
+        public const int MaxPath = 259;
+
+        // dir 안에 '이름 + 붙임말 + 확장자'가 한도 안에 들도록 이름 뒤쪽을 자름 (앞의 날짜·보낸 사람은 남김)
+        public static string FitName(string dir, string b, string suffix, string ext)
+        {
+            int room = MaxPath - (dir.TrimEnd('\\').Length + 1) - suffix.Length - ext.Length;
+            if (room < 8) throw new PathTooLongException();
+            if (b.Length <= room) return b;
+            string t = b.Substring(0, room);
+            if (t.Length > 0 && char.IsHighSurrogate(t[t.Length - 1])) t = t.Substring(0, t.Length - 1);
+            t = t.TrimEnd(' ', '.', '_');
+            return t.Length == 0 ? "file" : t;
+        }
+
+        // k번째 후보 경로: 1 → '이름.확장자', 2부터 → '이름 (k).확장자'
+        public static string Candidate(string dir, string b, string ext, int k)
+        {
+            string suffix = k == 1 ? "" : " (" + k + ")";
+            return Path.Combine(dir, FitName(dir, b, suffix, ext) + suffix + ext);
+        }
+
+        // 같은 폴더에 짧은 임시 이름으로 쓴 뒤 바꿈 (임시 이름 때문에 한도를 넘지 않게)
+        public static Action<string> WriteHook;   // 시험용: 만들 파일 경로를 알려 줌
+
+        public static void WriteFile(string target, byte[] data)
+        {
+            string dir = Path.GetDirectoryName(target);
+            string tmp = Path.Combine(dir ?? "", "~qp" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp");
+            if (WriteHook != null) { WriteHook(target); if (!(dir == null || tmp.Length > MaxPath)) WriteHook(tmp); }
+            if (dir == null || tmp.Length > MaxPath) { File.WriteAllBytes(target, data); return; }
+            try
+            {
+                File.WriteAllBytes(tmp, data);
+                if (File.Exists(target)) File.Delete(target);
+                File.Move(tmp, target);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
+        }
+
+        static string LongPathText(string dir, Exception ex)
+        {
+            return "경로가 너무 깁니다 — 이 폴더 경로가 " + (dir ?? "").Length + "자입니다. 폴더를 더 짧은 경로로 옮기거나 폴더 이름을 줄여 주세요";
+        }
+
         // 이 메일로 전에 만든 본문 PDF(같은 파일 ID)가 있으면 그 파일
         static string Reuse(string dir, string baseName, string hash)
         {
             for (int k = 1; k <= 5; k++)
             {
-                string p = Path.Combine(dir, k == 1 ? baseName + ".pdf" : baseName + " (" + k + ").pdf");
+                string p = Candidate(dir, baseName, ".pdf", k);
                 if (!File.Exists(p)) break;
                 try { if (HtmlPdf.PdfId(p) == hash) return p; } catch { }
             }
             return null;
         }
 
-        static string UniqueNew(string dir, string name)
+        static string UniqueNew(string dir, string baseName, string ext)
         {
-            string b = Path.GetFileNameWithoutExtension(name), e = Path.GetExtension(name);
             for (int k = 1; k < 1000; k++)
             {
-                string p = Path.Combine(dir, k == 1 ? name : b + " (" + k + ")" + e);
+                string p = Candidate(dir, baseName, ext, k);
                 if (!File.Exists(p) && !Directory.Exists(p)) return p;
             }
             throw new IOException("같은 이름의 파일이 너무 많습니다");
@@ -1031,9 +1097,10 @@ namespace QuadPane
         {
             if (name.Length == 0) name = "file.dat";
             string b = Path.GetFileNameWithoutExtension(name), e = Path.GetExtension(name);
+            if (e.Length > 20) { b = name; e = ""; }
             for (int k = 1; k < 1000; k++)
             {
-                string p = Path.Combine(dir, k == 1 ? name : b + " (" + k + ")" + e);
+                string p = Candidate(dir, b, e, k);
                 if (Directory.Exists(p)) continue;
                 if (File.Exists(p))
                 {
@@ -1041,9 +1108,7 @@ namespace QuadPane
                     if (fi.Length == data.Length && SameBytes(p, data)) { same = true; return p; }
                     continue;
                 }
-                string tmp = p + ".qptmp";
-                File.WriteAllBytes(tmp, data);
-                File.Move(tmp, p);
+                WriteFile(p, data);
                 same = false;
                 return p;
             }
@@ -1180,10 +1245,7 @@ namespace QuadPane
                     {
                         byte[] b = File.ReadAllBytes(pdfPath);
                         b = StampId(b, id);
-                        string tmp = target + ".qptmp";
-                        File.WriteAllBytes(tmp, b);
-                        if (File.Exists(target)) File.Delete(target);
-                        File.Move(tmp, target);
+                        MailSave.WriteFile(target, b);
                         goodBrowser = t[0]; goodMode = t[1];
                         return true;
                     }
@@ -1322,10 +1384,7 @@ namespace QuadPane
         {
             List<byte[]> pages = Render(m);
             byte[] pdf = Write(pages, m.Subject, id);
-            string tmp = target + ".qptmp";
-            File.WriteAllBytes(tmp, pdf);
-            if (File.Exists(target)) File.Delete(target);
-            File.Move(tmp, target);
+            MailSave.WriteFile(target, pdf);
         }
 
         class Ctx

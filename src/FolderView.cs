@@ -1941,7 +1941,8 @@ namespace QuadPane
                     {
                         List<string> f = r.Failed.Count > 12 ? r.Failed.GetRange(0, 12) : r.Failed;
                         Ui.Error(FindForm(), "일부를 저장하지 못했습니다.\n\n" + string.Join("\n", f.ToArray()) + (r.Failed.Count > 12 ? "\n…" : "")
-                            + (pdf && r.Pdf + r.PdfSame == 0 ? "\n\n본문 PDF는 Microsoft Edge로 만듭니다. Edge가 설치되어 있는지 확인해 주세요." : ""));
+                            + (r.PathTooLong ? "\n\n윈도우는 폴더 경로와 파일 이름을 합쳐 260자까지만 다룰 수 있습니다." :
+                               pdf && r.Pdf + r.PdfSame == 0 && r.Diag != null ? "\n\n본문 PDF는 Microsoft Edge로 만듭니다. Edge가 설치되어 있는지 확인해 주세요." : ""));
                     }
                 });
             });
