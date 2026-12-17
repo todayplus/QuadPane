@@ -193,7 +193,7 @@ namespace QuadPane
             t.DetectUrls = false;
             t.WordWrap = true;
             t.HideSelection = false;
-            ContextMenuStrip cm = new ContextMenuStrip();
+            ContextMenuStrip cm = Ui.NewMenu();
             ToolStripMenuItem copy = new ToolStripMenuItem("복사", null, delegate { t.Copy(); });
             ToolStripMenuItem all = new ToolStripMenuItem("모두 선택", null, delegate { t.SelectAll(); });
             ToolStripMenuItem wrap = new ToolStripMenuItem("자동 줄 바꿈", null, delegate (object s, EventArgs e) { t.WordWrap = !t.WordWrap; });
@@ -466,7 +466,7 @@ namespace QuadPane
 
         void ShowMoreMenu()
         {
-            ContextMenuStrip m = new ContextMenuStrip();
+            ContextMenuStrip m = Ui.NewMenu();
             string ext = item != null && !item.IsDir ? (item.Ext ?? "").ToLowerInvariant() : "";
             bool can = ext.Length > 0 && DocRender.Can(ext);
             ToolStripMenuItem own = new ToolStripMenuItem(can ? "'" + ext + "' 파일은 QuadPane이 직접 그리기" : "직접 그리기 (한글·파워포인트·메일만)");

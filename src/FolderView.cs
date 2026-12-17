@@ -38,13 +38,16 @@ namespace QuadPane
             Native.ExplorerTheme(Handle);
         }
 
+        protected virtual IntPtr SmallList { get { return Shell.SmallImageList; } }
+        protected virtual IntPtr LargeList { get { return Shell.LargeImageList; } }
+
         public void ApplyImageLists()
         {
             if (!Native.IsWindows || !IsHandleCreated) return;
             try
             {
-                Native.SendMessage(Handle, Native.LVM_SETIMAGELIST, (IntPtr)Native.LVSIL_SMALL, Shell.SmallImageList);
-                if (LargeImageList == null) Native.SendMessage(Handle, Native.LVM_SETIMAGELIST, (IntPtr)Native.LVSIL_NORMAL, Shell.LargeImageList);
+                Native.SendMessage(Handle, Native.LVM_SETIMAGELIST, (IntPtr)Native.LVSIL_SMALL, SmallList);
+                if (LargeImageList == null) Native.SendMessage(Handle, Native.LVM_SETIMAGELIST, (IntPtr)Native.LVSIL_NORMAL, LargeList);
             }
             catch { }
         }
@@ -53,6 +56,11 @@ namespace QuadPane
     // 시스템 아이콘을 쓰는 가상 목록
     class FileListView : ShareListView
     {
+        // 색 지정 폴더가 보이는 동안만 물들인 아이콘이 든 목록을 씀
+        public bool UseMirror;
+        protected override IntPtr SmallList { get { return UseMirror ? IconMirror.SmallHandle : Shell.SmallImageList; } }
+        protected override IntPtr LargeList { get { return UseMirror ? IconMirror.LargeHandle : Shell.LargeImageList; } }
+
         public FileListView()
         {
             DoubleBuffered = true;
@@ -150,6 +158,7 @@ namespace QuadPane
         readonly Label stLeft, stRight;
         TextBox renameBox; FileItem renameItem;
         int dropHi = -1;
+        int mirrorGen;
 
         public event EventHandler PathChanged;
 
@@ -260,7 +269,7 @@ namespace QuadPane
 
             List = new FileListView();
             List.Dock = DockStyle.Fill;
-            List.Font = Ui.Font;
+            List.Font = Ui.ListFont;
             List.Columns.Add("이름", Ui.S(250));
             List.Columns.Add("수정한 날짜", Ui.S(132));
             List.Columns.Add("유형", Ui.S(110));
@@ -404,7 +413,7 @@ namespace QuadPane
         public static string Normalize(string p)
         {
             if (p == null) return null;
-            p = p.Trim().Trim('"').Trim();
+            p = Net.FixSlashes(p.Trim().Trim('"').Trim());
             if (p.Length == 0) return null;
             if (p == PC || p == "내 PC" || p == "내 컴퓨터" || string.Equals(p, "This PC", StringComparison.OrdinalIgnoreCase)) return PC;
             p = Environment.ExpandEnvironmentVariables(p);
@@ -420,6 +429,7 @@ namespace QuadPane
             }
             if (p.StartsWith("file:", StringComparison.OrdinalIgnoreCase)) { try { p = new Uri(p).LocalPath; } catch { return null; } }
             if (p.Length == 2 && p[1] == ':') p += "\\";
+            if (Net.IsServerRoot(p)) return @"\\" + Net.Server(p);   // \\서버 → 공유 목록
             try { p = System.IO.Path.GetFullPath(p); } catch { return null; }
             if (p.Length > 3 && p.EndsWith("\\") && !p.StartsWith("\\\\")) p = p.TrimEnd('\\');
             return p;
@@ -429,6 +439,7 @@ namespace QuadPane
 
         public void Navigate(string target, bool addHistory, string select)
         {
+            target = Net.FixSlashes(target);
             string raw = (target ?? "").Trim().Trim('"').Trim();
             if (Normalize(raw) != PC && CaseFinder.LooksLikeQuery(raw))
             {
@@ -442,6 +453,7 @@ namespace QuadPane
             }
             string np = Normalize(target);
             if (np == null) { Ui.Error(FindForm(), "경로를 찾을 수 없습니다.\n" + target); UpdateAddress(true); return; }
+            if (Net.IsUnc(np)) { NavigateUnc(np, addHistory, select, false); return; }
             if (np != PC && !Directory.Exists(np))
             {
                 if (File.Exists(np))
@@ -460,6 +472,11 @@ namespace QuadPane
                     return;
                 }
             }
+            Commit(np, addHistory, select);
+        }
+
+        void Commit(string np, bool addHistory, string select)
+        {
             if (path != null && !Same(path, np))
             {
                 if (addHistory)
@@ -472,6 +489,67 @@ namespace QuadPane
             CommitRename(false);
             pendingSelect = select;
             StartLoad(np);
+        }
+
+        // 내부 서버(\\서버\공유): 닿는지 백그라운드에서 확인하고, 로그인이 필요하면 윈도우 로그인 창을 띄움
+        int uncGen;
+        void NavigateUnc(string np, bool addHistory, string select, bool afterLogin)
+        {
+            int g = ++uncGen;
+            bool startup = path == null;
+            stLeft.Text = np + (afterLogin ? " 다시 확인하는 중..." : " 연결하는 중...");
+            Cursor = Cursors.AppStarting;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int code = 3;
+                bool isFile = false;
+                try
+                {
+                    code = Net.Probe(np);
+                    isFile = code == 0 && !Net.IsServerRoot(np) && Net.IsFileAt(np);
+                }
+                catch (Exception ex) { Program.Log(ex); }
+                Program.Post(delegate
+                {
+                    if (IsDisposed || g != uncGen) return;
+                    Cursor = Cursors.Default;
+                    if (code == 0)
+                    {
+                        string dest = np, sel = select;
+                        if (isFile) { sel = System.IO.Path.GetFileName(np); dest = System.IO.Path.GetDirectoryName(np) ?? np; }
+                        Commit(dest, addHistory, sel);
+                        return;
+                    }
+                    // 프로그램을 켤 때 복원하는 탭은 로그인 창 없이 경로만 두고 오류를 목록에 표시 (F5로 다시 연결)
+                    if (startup) { Commit(np, false, null); return; }
+                    if (!afterLogin && Net.NeedsLogin(code))
+                    {
+                        int c = Net.Connect(FindForm().Handle, np, false);
+                        if (c == 0) { NavigateUnc(np, addHistory, select, true); return; }
+                        if (c == 1223) { UpdateStatus(); UpdateAddress(true); return; }
+                        code = c;
+                    }
+                    UpdateStatus();
+                    UpdateAddress(true);
+                    Ui.Error(FindForm(), "서버에 연결하지 못했습니다.\n" + np + "\n\n" + Net.ErrorText(code));
+                });
+            });
+        }
+
+        static List<FileItem> EnumShares(string server)
+        {
+            int err;
+            List<Net.Share> shares = Net.Shares(Net.Server(server), out err);
+            if (err != 0) throw new IOException(Net.ErrorText(err));
+            List<FileItem> list = new List<FileItem>();
+            foreach (Net.Share sh in shares)
+            {
+                FileItem it = new FileItem();
+                it.Name = sh.Name; it.Path = sh.Path; it.IsDir = true; it.Ext = "";
+                it.Type = sh.Remark.Length > 0 ? "공유 폴더 · " + sh.Remark : "공유 폴더";
+                list.Add(it);
+            }
+            return list;
         }
 
         void FindCase(string q)
@@ -507,7 +585,7 @@ namespace QuadPane
 
         void ShowCaseChoices(List<string> res)
         {
-            ContextMenuStrip m = new ContextMenuStrip();
+            ContextMenuStrip m = Ui.NewMenu();
             foreach (string r in res)
             {
                 string p = r;
@@ -543,6 +621,8 @@ namespace QuadPane
         public void GoUp()
         {
             if (path == null || path == PC) return;
+            if (Net.IsServerRoot(path)) { Navigate(PC, true, null); return; }
+            if (Net.IsShareRoot(path)) { Navigate(@"\\" + Net.Server(path), true, path.TrimEnd('\\')); return; }
             DirectoryInfo parent = null;
             try { parent = Directory.GetParent(path); } catch { }
             if (parent == null) Navigate(PC, true, path);
@@ -552,6 +632,7 @@ namespace QuadPane
         public void Reload(bool keepSel)
         {
             if (path == null) return;
+            if (loadError != null && Net.IsUnc(path)) { NavigateUnc(path, false, null, false); return; }   // 못 연 서버 폴더는 다시 연결(로그인)부터
             StartLoad(path);
         }
 
@@ -571,7 +652,7 @@ namespace QuadPane
             ThreadPool.QueueUserWorkItem(delegate
             {
                 List<FileItem> items = null; string err = null; long free = -1;
-                try { items = np == PC ? EnumPC() : EnumDir(np, showHidden, showSystem); }
+                try { items = np == PC ? EnumPC() : Net.IsServerRoot(np) ? EnumShares(np) : EnumDir(np, showHidden, showSystem); }
                 catch (UnauthorizedAccessException) { err = "이 폴더를 열 권한이 없습니다."; }
                 catch (Exception ex) { err = ex.Message; }
                 try
@@ -661,7 +742,35 @@ namespace QuadPane
                 it.Name = dn;
                 list.Add(it);
             }
+            // 열어 본 적 있거나 즐겨찾기·사건 위치에 있는 내부 서버
+            foreach (string server in RecentServers())
+            {
+                FileItem it = new FileItem();
+                it.Name = @"\\" + server; it.Path = @"\\" + server; it.IsDir = true; it.Ext = ""; it.Type = "네트워크 서버";
+                list.Add(it);
+            }
             return list;
+        }
+
+        static List<string> RecentServers()
+        {
+            List<string> paths = new List<string>();
+            try
+            {
+                paths.AddRange(AppSettings.History.ToArray());
+                foreach (Favorite f in AppSettings.Favorites.ToArray()) paths.Add(f.Path);
+                paths.AddRange(AppSettings.CaseRoots.ToArray());
+            }
+            catch { }
+            List<string> res = new List<string>();
+            foreach (string p in paths)
+            {
+                string sv = Net.Server(Net.FixSlashes(p ?? ""));
+                if (string.IsNullOrEmpty(sv)) continue;
+                if (!res.Exists(delegate (string x) { return Same(x, sv); })) res.Add(sv);
+                if (res.Count >= 12) break;
+            }
+            return res;
         }
 
         void ApplyLoad(string np, List<FileItem> items, string err, long free)
@@ -687,6 +796,7 @@ namespace QuadPane
             freeSpace = free;
             all = items ?? new List<FileItem>();
             dirty = false;
+            UpdateMirror(false);
             UpdateColumns();
             Rebuild();
 
@@ -835,6 +945,12 @@ namespace QuadPane
         {
             int i = e.ItemIndex;
             if (i < 0 || i >= view.Count) { e.Item = new ListViewItem(new string[] { "", "", "", "" }); return; }
+            if (List.UseMirror && mirrorGen != IconMirror.Gen)
+            {
+                mirrorGen = IconMirror.Gen;
+                lvCache = new ListViewItem[view.Count];
+                try { List.Invalidate(); } catch { }
+            }
             if (lvCache.Length != view.Count) lvCache = new ListViewItem[view.Count];
             ListViewItem li = lvCache[i];
             if (li == null)
@@ -846,6 +962,7 @@ namespace QuadPane
                 {
                     if (f.Icon == -2) f.Icon = Shell.IconIndex(f.Path, f.IsDir, f.IsDrive);
                     img = f.Icon;
+                    if (List.UseMirror) img = IconMirror.Map(f.Icon, f.IsDir && !f.IsDrive ? FolderColors.Get(f.Path) : Color.Empty);
                 }
                 li = new ListViewItem(f.Name, img);
                 if (path == PC)
@@ -861,6 +978,12 @@ namespace QuadPane
                     li.SubItems.Add(f.IsDir ? "" : Ui.SizeKB(f.Size));
                 }
                 if (f.Hidden) li.ForeColor = Color.FromArgb(135, 140, 148);
+                if (f.IsDir && !List.UseMirror && viewMode != 3 && FolderColors.Map.Count > 0)
+                {
+                    // 아이콘을 물들일 수 없을 때는 이름 글자색으로 표시
+                    Color fc = FolderColors.Get(f.Path);
+                    if (!fc.IsEmpty) li.ForeColor = FolderColors.TextColor(fc);
+                }
                 lvCache[i] = li;
             }
             e.Item = li;
@@ -1150,10 +1273,12 @@ namespace QuadPane
             int idx;
             if (thumbIdx.TryGetValue(f.Path, out idx)) return idx;
             EnqueueThumb(f.Path);
-            string key = f.IsDir ? "\\dir" : "\\ext" + (f.Ext ?? "").ToLowerInvariant();
+            Color tint = f.IsDir && !f.IsDrive ? FolderColors.Get(f.Path) : Color.Empty;
+            string key = f.IsDir ? "\\dir" + (tint.IsEmpty ? "" : "#" + tint.ToArgb()) : "\\ext" + (f.Ext ?? "").ToLowerInvariant();
             if (!thumbIdx.TryGetValue(key, out idx))
             {
                 Bitmap ic = f.IsDrive ? Shell.FileIcon(f.Path, true) : Shell.TypeIcon(f.Ext, f.IsDir, true);
+                if (ic != null && !tint.IsEmpty) { Bitmap t = IconMirror.Tint(ic, tint); ic.Dispose(); ic = t; }
                 using (Bitmap fr = Frame(ic, false)) idx = AddThumb(fr);
                 if (ic != null) ic.Dispose();
                 thumbIdx[key] = idx;
@@ -1196,6 +1321,10 @@ namespace QuadPane
                 {
                     if (gen != thumbGen || viewMode != 3 || IsDisposed) { fr.Dispose(); return; }
                     if (thumbs.Images.Count > 4000) { fr.Dispose(); return; }
+                    Color tint = Color.Empty;
+                    int tv;
+                    if (FolderColors.Map.Count > 0 && viewIndex.TryGetValue(path0, out tv) && tv < view.Count && view[tv].IsDir) tint = FolderColors.Get(path0);
+                    if (!tint.IsEmpty) { Bitmap t = IconMirror.Tint(fr, tint); fr.Dispose(); fr = t; }
                     int idx = AddThumb(fr);
                     fr.Dispose();
                     thumbIdx[path0] = idx;
@@ -1243,6 +1372,44 @@ namespace QuadPane
             if (!treeOn || body.Width < Ui.S(300)) return;
             int w = Math.Max(Ui.S(80), Math.Min(Ui.S(treeWidth), body.Width - Ui.S(200)));
             if (Math.Abs(treePanel.Width - w) > 1) treePanel.Width = w;
+        }
+
+        // 색 지정 폴더가 이 목록에 있으면 물들인 아이콘이 든 목록으로 바꿈 (없으면 윈도우 아이콘 목록 그대로)
+        void UpdateMirror(bool force)
+        {
+            bool want = false;
+            if (FolderColors.Map.Count > 0 && path != null && path != PC && Native.IsWindows)
+            {
+                foreach (FileItem f in all) if (f.IsDir && !f.IsDrive && !FolderColors.Get(f.Path).IsEmpty) { want = true; break; }
+                if (want && !IconMirror.Ok) want = false;
+            }
+            if (want == List.UseMirror && !force) return;
+            List.UseMirror = want;
+            mirrorGen = IconMirror.Gen;
+            List.ApplyImageLists();
+            lvCache = new ListViewItem[view.Count];
+            try { List.Invalidate(); } catch { }
+        }
+
+        // 폴더 색을 바꾼 뒤
+        public void ColorsChanged()
+        {
+            UpdateMirror(true);
+            if (viewMode == 3) ResetThumbs();
+            lvCache = new ListViewItem[view.Count];
+            try { List.Invalidate(); } catch { }
+            if (tree != null) tree.ColorsChanged();
+        }
+
+        // 설정한 목록 글자 크기
+        public void ApplyFonts()
+        {
+            if (List.Font != Ui.ListFont) List.Font = Ui.ListFont;
+            if (tree != null) tree.ApplyFont();
+            if (renameBox != null) renameBox.Font = List.Font;
+            lvCache = new ListViewItem[view.Count];
+            UpdateListWidth();
+            try { List.Invalidate(); } catch { }
         }
 
         public void RefreshTree()
@@ -1369,7 +1536,7 @@ namespace QuadPane
         }
 
         // ---------- 파일 작업 ----------
-        bool CanWrite { get { return path != null && path != PC && loadError == null; } }
+        bool CanWrite { get { return path != null && path != PC && !Net.IsServerRoot(path) && loadError == null; } }
 
         public void CopySel(bool cut)
         {
@@ -1384,7 +1551,7 @@ namespace QuadPane
 
         void PasteInto(string dir)
         {
-            if (dir == null || dir == PC) return;
+            if (dir == null || dir == PC || Net.IsServerRoot(dir)) return;
             bool cut;
             string[] files = FileOps.GetClipboard(out cut);
             if (files == null || files.Length == 0) { PasteImage(dir); return; }
@@ -1441,7 +1608,7 @@ namespace QuadPane
 
         public void DeleteSel(bool permanent)
         {
-            if (path == PC) return;
+            if (path == PC || Net.IsServerRoot(path)) return;
             string[] p = SelectedPaths();
             if (p.Length == 0) return;
             FileOps.Delete(this, p, permanent, null);
@@ -1487,7 +1654,7 @@ namespace QuadPane
         public void CopyMoveTo(string dest, bool move)
         {
             string[] p = SelectedPaths();
-            if (p.Length == 0 || dest == null || dest == PC) return;
+            if (p.Length == 0 || dest == null || dest == PC || Net.IsServerRoot(dest)) return;
             if (move) FileOps.Move(this, p, dest, null); else FileOps.Copy(this, p, dest, null);
         }
 
@@ -1597,7 +1764,18 @@ namespace QuadPane
             else ShowBackgroundMenu(List.PointToScreen(new Point(Ui.S(20), Ui.S(30))));
         }
 
-        const int XNewTab = 1, XCopyPath = 2, XRename = 3, XCopyTo = 100, XMoveTo = 200, XApp = 300, XMail = 400;
+        const int XNewTab = 1, XCopyPath = 2, XRename = 3, XCopyTo = 100, XMoveTo = 200, XApp = 300, XMail = 400, XColor = 500;
+
+        // 고른 것 가운데 색을 넣을 수 있는 폴더
+        List<string> SelectedFolderPaths()
+        {
+            List<string> l = new List<string>();
+            if (path == null || path == PC) return l;
+            foreach (FileItem f in SelectedItems()) if (f.IsDir && !f.IsDrive) l.Add(f.Path);
+            return l;
+        }
+
+        static string ColorMenuText(int n) { return n > 1 ? "폴더 색 (" + n + "개)" : "폴더 색"; }
 
         static bool IsMail(string p) { return p.EndsWith(".eml", StringComparison.OrdinalIgnoreCase); }
 
@@ -1702,6 +1880,8 @@ namespace QuadPane
             }
             int mails = SelectedMails().Count;
             if (mails > 0) extras.Add(MailMenu(mails));
+            List<string> dirs = SelectedFolderPaths();
+            if (dirs.Count > 0) extras.Add(FolderColors.Extra(ColorMenuText(dirs.Count), dirs, XColor));
             extras.Add(new ShellMenu.Extra("경로 복사", XCopyPath));
             if (sel.Count > 1 && path != PC) extras.Add(new ShellMenu.Extra("이름 일괄 바꾸기... (Ctrl+M)", XRename));
             bool shift = (ModifierKeys & Keys.Shift) != 0;
@@ -1716,6 +1896,7 @@ namespace QuadPane
             else if (r == XCopyPath) CopyPath();
             else if (r == XRename) BatchRename();
             else if (r >= XMail && r <= XMail + 2) SaveMails(r != XMail + 2, r != XMail + 1);
+            else if (r >= XColor && r <= XColor + 41) { if (FolderColors.RunExtra(r, XColor, SelectedFolderPaths(), FindForm())) main.FolderColorsChanged(); }
             else if (r >= XApp && r < XApp + 50 && r - XApp < menuApps.Count) ExtApps.Run(FindForm(), menuApps[r - XApp], SelectedPaths(), path, main.ShowApps);
             else if (r >= XMoveTo && r < XMoveTo + 4) CopyMoveTo(main.PanePath(r - XMoveTo), true);
             else if (r >= XCopyTo && r < XCopyTo + 4) CopyMoveTo(main.PanePath(r - XCopyTo), false);
@@ -1724,7 +1905,7 @@ namespace QuadPane
         // 윈도우 메뉴를 띄울 수 없을 때 쓰는 기본 메뉴
         void ShowFallbackMenu(Point screen, List<FileItem> sel)
         {
-            ContextMenuStrip m = new ContextMenuStrip();
+            ContextMenuStrip m = Ui.NewMenu();
             m.Items.Add("열기", null, delegate { OpenSelected(); });
             if (sel.Count == 1 && sel[0].IsDir) m.Items.Add("새 탭에서 열기", null, delegate { main.OpenNewTab(Pane, sel[0].Path, false); });
             string[] selPaths = SelectedPaths();
@@ -1748,6 +1929,8 @@ namespace QuadPane
                 mm.DropDownItems.Add("첨부만 저장 ('" + MailSave.AttDir + "' 폴더)", null, delegate { SaveMails(false, true); });
                 m.Items.Add(mm);
             }
+            List<string> dirs = SelectedFolderPaths();
+            if (dirs.Count > 0) m.Items.Add(FolderColors.MenuItem(ColorMenuText(dirs.Count), dirs, FindForm(), main.FolderColorsChanged));
             m.Items.Add("경로 복사", null, delegate { CopyPath(); });
             m.Items.Add("속성", null, delegate { ShowProperties(); });
             ShowAndDispose(m, screen);
@@ -1786,7 +1969,7 @@ namespace QuadPane
 
         void ShowBackgroundMenu(Point screen)
         {
-            ContextMenuStrip m = new ContextMenuStrip();
+            ContextMenuStrip m = Ui.NewMenu();
             ToolStripMenuItem viewMenu = new ToolStripMenuItem("보기");
             AddViewItems(viewMenu.DropDownItems);
             m.Items.Add(viewMenu);
@@ -1813,6 +1996,7 @@ namespace QuadPane
                 if (nw.DropDownItems.Count > 0) m.Items.Add(nw);
                 m.Items.Add(new ToolStripSeparator());
                 AddOtherPaneItems(m.Items, false);
+                if (!Net.IsServerRoot(path)) m.Items.Add(FolderColors.MenuItem("이 폴더 색", new List<string> { path }, FindForm(), main.FolderColorsChanged));
                 m.Items.Add("경로 복사", null, delegate { CopyPath(); });
                 m.Items.Add("탐색기에서 열기", null, delegate { Shell.ShowInExplorer(path, false); });
                 m.Items.Add("명령 프롬프트 열기", null, delegate { Shell.RunIn("cmd.exe", path); });
@@ -1867,14 +2051,14 @@ namespace QuadPane
 
         void ShowViewMenu(Control c, Point at)
         {
-            ContextMenuStrip m = new ContextMenuStrip();
+            ContextMenuStrip m = Ui.NewMenu();
             AddViewItems(m.Items);
             ShowAndDispose(m, c.PointToScreen(at));
         }
 
         void ShowFavMenu()
         {
-            ContextMenuStrip m = new ContextMenuStrip();
+            ContextMenuStrip m = Ui.NewMenu();
             main.FillGoMenu(m.Items, this);
             ShowAndDispose(m, bFav.PointToScreen(new Point(0, bFav.Height)));
         }
@@ -1929,7 +2113,7 @@ namespace QuadPane
 
         public static DragDropEffects DropEffect(DragEventArgs e, string[] files, string target)
         {
-            if (files == null || files.Length == 0 || target == null || target == PC) return DragDropEffects.None;
+            if (files == null || files.Length == 0 || target == null || target == PC || Net.IsServerRoot(target)) return DragDropEffects.None;
             bool sameFolder = true;
             foreach (string f in files)
             {

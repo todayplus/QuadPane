@@ -70,6 +70,23 @@ namespace QuadPane
         public static int PreviewDelay = 250;
         public static int DefaultView = 2;   // 새 탭 보기 방식 (기본: 목록)
         public static HashSet<string> OwnPreview = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // 윈도우 처리기 대신 직접 그릴 확장자
+        // 탭 모양·글자 크기 (1.3)
+        public static bool TabFitText;                 // 탭 폭을 이름 길이에 맞춤
+        public static int TabMaxWidth = 210, TabMinWidth = 96;
+        public static float MenuFontSize = 9f, TabFontSize = 9f, ListFontSize = 9f;
+        // 폴더 색 → 탭 색
+        public static bool TabColor = true, TabColorInherit = true;
+        public const int TabWidthMin = 40, TabWidthMax = 480;
+
+        public static void ClampLook()
+        {
+            TabMaxWidth = Math.Max(TabWidthMin + 20, Math.Min(TabWidthMax, TabMaxWidth));
+            TabMinWidth = Math.Max(TabWidthMin, Math.Min(TabMaxWidth, TabMinWidth));
+            MenuFontSize = FontSize(MenuFontSize); TabFontSize = FontSize(TabFontSize); ListFontSize = FontSize(ListFontSize);
+        }
+
+        static float FontSize(float v) { return float.IsNaN(v) ? 9f : (float)Math.Round(Math.Max(7f, Math.Min(20f, v)) * 2) / 2f; }
+
         public static int ActivePane;
         public static PaneState[] Panes = new PaneState[4];
         public static List<Favorite> Favorites = new List<Favorite>();
@@ -132,6 +149,22 @@ namespace QuadPane
                 migrateView = OlderThan(r.GetAttribute("version"), 1, 2);
                 OwnPreview.Clear();
                 foreach (string x in r.GetAttribute("ownPreview").Split(new char[] { ',', ' ' }, StringSplitOptions.RemoveEmptyEntries)) OwnPreview.Add(x.StartsWith(".") ? x : "." + x);
+                TabFitText = Bool(r, "tabFit", false);
+                TabMaxWidth = Int(r, "tabMaxWidth", 210);
+                TabMinWidth = Int(r, "tabMinWidth", 96);
+                MenuFontSize = Float(r, "menuFont", 9f);
+                TabFontSize = Float(r, "tabFont", 9f);
+                ListFontSize = Float(r, "listFont", 9f);
+                TabColor = Bool(r, "tabColor", true);
+                TabColorInherit = Bool(r, "tabColorInherit", true);
+                ClampLook();
+                FolderColors.Map.Clear();
+                foreach (XmlElement fc in r.SelectNodes("folderColor"))
+                {
+                    Color c = FolderColors.Parse(fc.GetAttribute("color"));
+                    string fp = FolderColors.Norm(fc.GetAttribute("path"));
+                    if (!c.IsEmpty && fp != null) FolderColors.Map[fp] = c;
+                }
                 ActivePane = Int(r, "activePane", 0);
                 Maximized = Bool(r, "maximized", false);
                 string b = r.GetAttribute("bounds");
@@ -237,6 +270,14 @@ namespace QuadPane
                     List<string> own = new List<string>(OwnPreview);
                     own.Sort(StringComparer.OrdinalIgnoreCase);
                     w.WriteAttributeString("ownPreview", string.Join(",", own.ToArray()));
+                    w.WriteAttributeString("tabFit", TabFitText ? "1" : "0");
+                    w.WriteAttributeString("tabMaxWidth", TabMaxWidth.ToString(Inv));
+                    w.WriteAttributeString("tabMinWidth", TabMinWidth.ToString(Inv));
+                    w.WriteAttributeString("menuFont", MenuFontSize.ToString("0.#", Inv));
+                    w.WriteAttributeString("tabFont", TabFontSize.ToString("0.#", Inv));
+                    w.WriteAttributeString("listFont", ListFontSize.ToString("0.#", Inv));
+                    w.WriteAttributeString("tabColor", TabColor ? "1" : "0");
+                    w.WriteAttributeString("tabColorInherit", TabColorInherit ? "1" : "0");
                     w.WriteAttributeString("activePane", ActivePane.ToString(Inv));
                     w.WriteAttributeString("maximized", Maximized ? "1" : "0");
                     w.WriteAttributeString("caseDepth", CaseDepth.ToString(Inv));
@@ -268,6 +309,15 @@ namespace QuadPane
                     {
                         w.WriteStartElement("caseRoot");
                         w.WriteAttributeString("path", c);
+                        w.WriteEndElement();
+                    }
+                    List<string> colored = new List<string>(FolderColors.Map.Keys);
+                    colored.Sort(StringComparer.OrdinalIgnoreCase);
+                    foreach (string cp in colored)
+                    {
+                        w.WriteStartElement("folderColor");
+                        w.WriteAttributeString("path", cp);
+                        w.WriteAttributeString("color", FolderColors.Hex(FolderColors.Map[cp]));
                         w.WriteEndElement();
                     }
                     foreach (Workspace ws0 in Workspaces)
@@ -389,6 +439,12 @@ namespace QuadPane
         {
             int v;
             return int.TryParse(e.GetAttribute(name), NumberStyles.Integer, Inv, out v) ? v : def;
+        }
+
+        static float Float(XmlElement e, string name, float def)
+        {
+            float v;
+            return float.TryParse(e.GetAttribute(name), NumberStyles.Float, Inv, out v) ? v : def;
         }
 
         static bool Bool(XmlElement e, string name, bool def)

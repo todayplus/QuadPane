@@ -12,6 +12,8 @@ namespace QuadPane
     {
         public static float Scale = 1f;
         public static Font Font, BoldFont, SmallFont, GlyphFont, MonoFont;
+        // 설정에서 고르는 글자 크기 (메뉴·도구 모음 / 탭 / 파일 목록·트리)
+        public static Font MenuFont, TabFont, TabBoldFont, ListFont;
         public static bool HasGlyphs;
         public static readonly CultureInfo Ko = new CultureInfo("ko-KR");
 
@@ -47,6 +49,81 @@ namespace QuadPane
             catch { }
             HasGlyphs = glyph != null;
             GlyphFont = HasGlyphs ? new Font(glyph, 10f) : Font;
+            MenuFont = TabFont = ListFont = Font;
+            TabBoldFont = BoldFont;
+        }
+
+        // 설정의 글자 크기로 글꼴을 다시 만듦 (바뀌지 않은 것은 그대로)
+        public static void ApplyFontSettings()
+        {
+            MenuFont = Sized(MenuFont, AppSettings.MenuFontSize, FontStyle.Regular);
+            TabFont = Sized(TabFont, AppSettings.TabFontSize, FontStyle.Regular);
+            TabBoldFont = Sized(TabBoldFont, AppSettings.TabFontSize, FontStyle.Bold);
+            ListFont = Sized(ListFont, AppSettings.ListFontSize, FontStyle.Regular);
+        }
+
+        static Font Sized(Font cur, float pt, FontStyle st)
+        {
+            if (cur != null && Math.Abs(cur.SizeInPoints - pt) < 0.01f && cur.Style == st) return cur;
+            if (Math.Abs(pt - 9f) < 0.01f) return st == FontStyle.Bold ? BoldFont : Font;
+            try { return new Font(Font.FontFamily, pt, st); } catch { return st == FontStyle.Bold ? BoldFont : Font; }
+        }
+
+        // QuadPane 자체 메뉴 (설정한 메뉴 글자 크기). 하위 메뉴는 열 때 글자 크기를 맞춤
+        public static ContextMenuStrip NewMenu()
+        {
+            ContextMenuStrip m = new ContextMenuStrip();
+            m.Font = MenuFont ?? Font;
+            m.Opening += delegate
+            {
+                Font f = MenuFont ?? Font;
+                if (m.Font != f) m.Font = f;   // 미리 만들어 둔 메뉴도 글자 크기를 바꾼 뒤 따라감
+                MenuFonts(m.Items);
+            };
+            return m;
+        }
+
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ToolStripDropDownItem, object> fontHooked =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<ToolStripDropDownItem, object>();
+
+        // 하위 메뉴(드롭다운)는 위 메뉴의 글꼴을 따르지 않으므로 하나하나 맞춤.
+        // 열 때 항목을 채우는 메뉴도 열릴 때마다 다시 맞춤
+        public static void MenuFonts(ToolStripItemCollection items)
+        {
+            Font f = MenuFont ?? Font;
+            foreach (ToolStripItem it in items)
+            {
+                ToolStripDropDownItem d = it as ToolStripDropDownItem;
+                if (d == null) continue;
+                if (d.HasDropDownItems)
+                {
+                    if (d.DropDown.Font != f) d.DropDown.Font = f;
+                    MenuFonts(d.DropDownItems);
+                }
+                object dummy;
+                if (!fontHooked.TryGetValue(d, out dummy))
+                {
+                    fontHooked.Add(d, null);
+                    ToolStripDropDownItem cap = d;
+                    cap.DropDownOpening += delegate
+                    {
+                        if (!cap.HasDropDownItems) return;
+                        Font mf = MenuFont ?? Font;
+                        if (cap.DropDown.Font != mf) cap.DropDown.Font = mf;
+                        MenuFonts(cap.DropDownItems);
+                    };
+                }
+            }
+        }
+
+        // a를 t만큼, b를 (1-t)만큼 섞은 색
+        public static Color Blend(Color a, Color b, double t)
+        {
+            t = Math.Max(0, Math.Min(1, t));
+            return Color.FromArgb(255,
+                (int)Math.Round(a.R * t + b.R * (1 - t)),
+                (int)Math.Round(a.G * t + b.G * (1 - t)),
+                (int)Math.Round(a.B * t + b.B * (1 - t)));
         }
 
         // MDL2 글리프가 없으면 대체 문자

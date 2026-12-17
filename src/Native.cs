@@ -198,6 +198,16 @@ namespace QuadPane
         [DllImport("user32.dll")] public static extern bool IsChild(IntPtr hWndParent, IntPtr hWnd);
         [DllImport("user32.dll")] public static extern IntPtr CreatePopupMenu();
         [DllImport("user32.dll")] public static extern bool DestroyMenu(IntPtr hMenu);
+        public const uint MIIM_BITMAP = 0x80, MF_CHECKED = 0x8;
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct MENUITEMINFO
+        {
+            public uint cbSize, fMask, fType, fState, wID;
+            public IntPtr hSubMenu, hbmpChecked, hbmpUnchecked, dwItemData, dwTypeData;
+            public uint cch;
+            public IntPtr hbmpItem;
+        }
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SetMenuItemInfo(IntPtr hMenu, uint uItem, bool fByPosition, ref MENUITEMINFO lpmii);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool AppendMenu(IntPtr hMenu, uint uFlags, IntPtr uIDNewItem, string lpNewItem);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool InsertMenu(IntPtr hMenu, uint uPosition, uint uFlags, IntPtr uIDNewItem, string lpNewItem);
         [DllImport("user32.dll")] public static extern int TrackPopupMenuEx(IntPtr hmenu, uint fuFlags, int x, int y, IntPtr hwnd, IntPtr lptpm);

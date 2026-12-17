@@ -254,7 +254,7 @@ namespace QuadPane
         {
             FileItem f = CurrentItem();
             if (f == null) return;
-            ContextMenuStrip m = new ContextMenuStrip();
+            ContextMenuStrip m = Ui.NewMenu();
             m.Items.Add("열기", null, delegate { OpenItem(f); });
             m.Items.Add("현재 창에서 파일 위치 열기", null, delegate { main.ShowInActiveView(f.Path); });
             m.Items.Add("새 탭에서 파일 위치 열기", null, delegate { main.ShowInNewTab(f.Path); });

@@ -14,7 +14,8 @@ namespace QuadPane
     {
         public class Extra
         {
-            public string Text; public int Id; public bool Enabled = true; public bool Separator;
+            public string Text; public int Id; public bool Enabled = true; public bool Separator, Checked;
+            public Color Swatch = Color.Empty;   // 색 견본 (폴더 색 메뉴)
             public List<Extra> Children;
             public Extra(string text, int id) { Text = text; Id = id; }
             public static Extra Sep() { Extra e = new Extra(null, 0); e.Separator = true; return e; }
@@ -61,7 +62,7 @@ namespace QuadPane
             }
         }
 
-        static void AddExtras(IntPtr hMenu, List<Extra> extras, ref uint pos, List<IntPtr> subMenus)
+        static void AddExtras(IntPtr hMenu, List<Extra> extras, ref uint pos, List<IntPtr> subMenus, List<IntPtr> bitmaps)
         {
             foreach (Extra e in extras)
             {
@@ -73,16 +74,34 @@ namespace QuadPane
                     subMenus.Add(sub);
                     foreach (Extra c in e.Children)
                     {
-                        if (c.Separator) Native.AppendMenu(sub, Native.MF_SEPARATOR, IntPtr.Zero, null);
-                        else Native.AppendMenu(sub, Native.MF_STRING | (c.Enabled ? 0 : Native.MF_GRAYED), (IntPtr)(ExtraBase + c.Id), c.Text);
+                        if (c.Separator) { Native.AppendMenu(sub, Native.MF_SEPARATOR, IntPtr.Zero, null); continue; }
+                        uint id = (uint)(ExtraBase + c.Id);
+                        Native.AppendMenu(sub, Native.MF_STRING | (c.Enabled ? 0 : Native.MF_GRAYED) | (c.Checked ? Native.MF_CHECKED : 0), (IntPtr)id, c.Text);
+                        if (!c.Swatch.IsEmpty) SetSwatch(sub, id, c.Swatch, bitmaps);
                     }
                     Native.InsertMenu(hMenu, pos++, f | Native.MF_POPUP, sub, e.Text);
                 }
                 else
                 {
-                    Native.InsertMenu(hMenu, pos++, f, (IntPtr)(ExtraBase + e.Id), e.Text);
+                    Native.InsertMenu(hMenu, pos++, f | (e.Checked ? Native.MF_CHECKED : 0), (IntPtr)(ExtraBase + e.Id), e.Text);
                 }
             }
+        }
+
+        static void SetSwatch(IntPtr menu, uint id, Color c, List<IntPtr> bitmaps)
+        {
+            try
+            {
+                IntPtr hb = FolderColors.SwatchHbitmap(c, Math.Max(12, Ui.S(14)));
+                if (hb == IntPtr.Zero) return;
+                bitmaps.Add(hb);
+                Native.MENUITEMINFO mi = new Native.MENUITEMINFO();
+                mi.cbSize = (uint)Marshal.SizeOf(typeof(Native.MENUITEMINFO));
+                mi.fMask = Native.MIIM_BITMAP;
+                mi.hbmpItem = hb;
+                Native.SetMenuItemInfo(menu, id, false, ref mi);
+            }
+            catch { }
         }
 
         // 반환값: 고른 추가 메뉴 번호, 셸 메뉴를 실행했거나 취소하면 0
@@ -93,6 +112,7 @@ namespace QuadPane
             IntPtr hwnd = form != null ? form.Handle : owner.Handle;
             List<IntPtr> abs = new List<IntPtr>();
             List<IntPtr> subMenus = new List<IntPtr>();
+            List<IntPtr> bitmaps = new List<IntPtr>();
             IShellFolder parent = null;
             IContextMenu cm = null;
             IntPtr hMenu = IntPtr.Zero;
@@ -126,7 +146,7 @@ namespace QuadPane
                 uint pos = 0;
                 if (extras != null && extras.Count > 0)
                 {
-                    AddExtras(hMenu, extras, ref pos, subMenus);
+                    AddExtras(hMenu, extras, ref pos, subMenus, bitmaps);
                     Native.InsertMenu(hMenu, pos++, Native.MF_BYPOSITION | Native.MF_SEPARATOR, IntPtr.Zero, null);
                 }
 
@@ -157,6 +177,7 @@ namespace QuadPane
                 if (hook != null) try { hook.ReleaseHandle(); } catch { }
                 if (hMenu != IntPtr.Zero) Native.DestroyMenu(hMenu);
                 foreach (IntPtr s in subMenus) Native.DestroyMenu(s);
+                foreach (IntPtr b in bitmaps) Native.DeleteObject(b);
                 if (cm != null) try { Marshal.ReleaseComObject(cm); } catch { }
                 if (parent != null) try { Marshal.ReleaseComObject(parent); } catch { }
                 foreach (IntPtr p in abs) Marshal.FreeCoTaskMem(p);

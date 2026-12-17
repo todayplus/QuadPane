@@ -62,7 +62,7 @@ namespace QuadPane
             };
             PreviewKeyDown += OnKeys;
 
-            ContextMenuStrip cm = new ContextMenuStrip();
+            ContextMenuStrip cm = Ui.NewMenu();
             cm.Items.Add("복사", null, delegate { Exec("Copy"); });
             cm.Items.Add("모두 선택", null, delegate { Exec("SelectAll"); });
             cm.Items.Add(new ToolStripSeparator());

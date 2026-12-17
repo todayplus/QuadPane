@@ -33,6 +33,7 @@ namespace QuadPane
             Strip.TabMoved += MoveTab;
             Strip.TabMenu += ShowTabMenu;
             Strip.StripMouseDown += delegate { main.SetActivePane(this); };
+            Strip.WidthWheel += delegate (int d) { main.NudgeTabWidth(d); };
             Strip.TabDragOver += delegate (object s, DragEventArgs e)
             {
                 int t = Strip.DragTargetTab;
@@ -187,10 +188,12 @@ namespace QuadPane
                 TabStrip.Tab t = new TabStrip.Tab();
                 t.Title = v.Title;
                 t.Tip = v.DisplayPath;
+                if (AppSettings.TabColor) t.Color = FolderColors.Find(v.Path, AppSettings.TabColorInherit);
+                if (!t.Color.IsEmpty) t.Tip += "\n폴더 색: " + FolderColors.NameOf(t.Color);
                 Strip.Tabs.Add(t);
             }
             Strip.Active = active;
-            Strip.Invalidate();
+            Strip.TabsChanged();
         }
 
         public void FocusList()
@@ -202,7 +205,7 @@ namespace QuadPane
         void ShowTabMenu(int i, Point screen)
         {
             main.SetActivePane(this);
-            ContextMenuStrip m = new ContextMenuStrip();
+            ContextMenuStrip m = Ui.NewMenu();
             m.Items.Add("새 탭", null, delegate { main.NewTab(this); });
             m.Items.Add("탭 복제", null, delegate
             {
@@ -228,6 +231,19 @@ namespace QuadPane
                 open.DropDownItems.Add(new ToolStripMenuItem("창 " + (p + 1), null, delegate { main.OpenInPane(target, Views[i].Path); }));
             }
             if (open.DropDownItems.Count > 0) m.Items.Add(open);
+            m.Items.Add(new ToolStripSeparator());
+            string tp = Views[i].Path;
+            bool colorable = tp != null && tp != FolderView.PC && !Net.IsServerRoot(tp);
+            List<string> one = new List<string>();
+            if (colorable) one.Add(tp);
+            ToolStripMenuItem color = FolderColors.MenuItem("폴더 색", one, main, main.FolderColorsChanged);
+            if (colorable)
+            {
+                Color inherited = FolderColors.Get(tp).IsEmpty ? FolderColors.Find(tp, true) : Color.Empty;
+                if (!inherited.IsEmpty) color.ToolTipText = "상위 폴더의 색(" + FolderColors.NameOf(inherited) + ")을 따르는 중입니다.";
+            }
+            m.Items.Add(color);
+            m.Items.Add(main.TabWidthMenu());
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add("탭 닫기", null, delegate { Close(i); });
             ToolStripItem others = m.Items.Add("다른 탭 모두 닫기", null, delegate { CloseOthers(i); });

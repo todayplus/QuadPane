@@ -63,6 +63,8 @@ namespace QuadPane
             Controls.Add(tools);
             Controls.Add(menu);
             MainMenuStrip = menu;
+            Ui.MenuFonts(menu.Items);
+            Ui.MenuFonts(tools.Items);
 
             for (int i = 0; i < 4; i++)
             {
@@ -78,6 +80,7 @@ namespace QuadPane
             SetActivePane(Panes[Math.Max(0, Math.Min(VisiblePaneCount - 1, AppSettings.ActivePane))]);
 
             FileOps.Changed += OnFilesChanged;
+            FolderColors.Changed += FolderColorsChanged;
             saveTimer = new Timer();
             saveTimer.Interval = 90000;
             saveTimer.Tick += delegate { if (WindowState != FormWindowState.Minimized) SaveSession(); };
@@ -95,7 +98,7 @@ namespace QuadPane
         MenuStrip BuildMenu()
         {
             MenuStrip m = new MenuStrip();
-            m.Font = Ui.Font;
+            m.Font = Ui.MenuFont;
             m.BackColor = Ui.NavBack;
             m.Padding = new Padding(Ui.S(4), Ui.S(2), 0, Ui.S(2));
 
@@ -171,9 +174,26 @@ namespace QuadPane
                 Item("목록", null, delegate { WithView(delegate (FolderView v) { v.SetViewMode(2); }); }),
                 Item("미리 보기 그림 (썸네일)", null, delegate { WithView(delegate (FolderView v) { v.SetViewMode(3); }); })
             };
+            ToolStripMenuItem tabW = new ToolStripMenuItem("탭 폭");
+            tabW.DropDownItems.Add("-");
+            tabW.DropDownOpening += delegate { FillTabWidthMenu(tabW); };
+            ToolStripMenuItem fontM = new ToolStripMenuItem("글자 크기");
+            fontM.DropDownItems.Add("-");
+            fontM.DropDownOpening += delegate { FillFontMenu(fontM); };
+            ToolStripMenuItem colorM = new ToolStripMenuItem("현재 폴더 색");
+            colorM.DropDownItems.Add("-");
+            colorM.DropDownOpening += delegate
+            {
+                colorM.DropDownItems.Clear();
+                FolderView v = ActiveView;
+                List<string> one = new List<string>();
+                if (v != null && v.Path != null && v.Path != FolderView.PC && !Net.IsServerRoot(v.Path)) one.Add(v.Path);
+                FolderColors.Fill(colorM.DropDownItems, one, this, FolderColorsChanged);
+            };
             viewM.DropDownOpening += delegate
             {
                 FolderView v = ActiveView;
+                colorM.Enabled = v != null && v.Path != null && v.Path != FolderView.PC && !Net.IsServerRoot(v.Path);
                 pv.Checked = v != null && v.PreviewOn;
                 tr.Checked = v != null && v.TreeOn;
                 hid.Checked = AppSettings.ShowHidden;
@@ -192,6 +212,8 @@ namespace QuadPane
                 modes[0], modes[1], modes[2], modes[3],
                 new ToolStripSeparator(),
                 hid,
+                new ToolStripSeparator(),
+                colorM, tabW, fontM,
                 new ToolStripSeparator(),
                 Item("새로 고침", "F5", delegate { WithView(delegate (FolderView v) { v.Reload(true); }); })
             });
@@ -234,6 +256,7 @@ namespace QuadPane
         ToolStrip BuildTools()
         {
             ToolStrip t = new ToolStrip();
+            t.Font = Ui.MenuFont;
             t.GripStyle = ToolStripGripStyle.Hidden;
             t.BackColor = Ui.NavBack;
             t.Padding = new Padding(Ui.S(6), Ui.S(1), Ui.S(4), Ui.S(2));
@@ -824,13 +847,17 @@ namespace QuadPane
             foreach (FolderView v in AllViews()) v.RefreshTree();
         }
 
-        public void ShowSettings()
+        public void ShowSettings() { ShowSettings(0); }
+
+        public void ShowSettings(int page)
         {
             bool hidden = AppSettings.ShowHidden, sys = AppSettings.ShowSystem, handlers = AppSettings.UseHandlers;
-            using (SettingsDialog d = new SettingsDialog())
+            string look = LookKey();
+            using (SettingsDialog d = new SettingsDialog(page))
             {
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 if (d.ApplyViewToAll) foreach (FolderView v in AllViews()) v.SetViewMode(AppSettings.DefaultView);
+                if (d.ColorsChanged) FolderColorsChanged();
             }
             if (hidden != AppSettings.ShowHidden || sys != AppSettings.ShowSystem)
             {
@@ -842,8 +869,129 @@ namespace QuadPane
                 PreviewHandlerHost.ClearCache();
                 foreach (FolderView v in AllViews()) v.UpdatePreview(true);
             }
+            if (look != LookKey()) ApplyLook();
+            foreach (PaneControl p in Panes) p.RefreshTitles();
             UpdateToolStates();
             AppSettings.Save();
+        }
+
+        static string LookKey()
+        {
+            return string.Join("|", new string[] {
+                AppSettings.TabFitText ? "1" : "0", AppSettings.TabMaxWidth.ToString(), AppSettings.TabMinWidth.ToString(),
+                AppSettings.MenuFontSize.ToString(), AppSettings.TabFontSize.ToString(), AppSettings.ListFontSize.ToString() });
+        }
+
+        // ---------- 탭 폭 · 글자 크기 · 폴더 색 ----------
+        static readonly int[][] TabWidthPresets = { new int[] { 260, 120 }, new int[] { 210, 96 }, new int[] { 150, 72 }, new int[] { 100, 48 } };
+        static readonly string[] TabWidthNames = { "넓게", "보통", "좁게", "아주 좁게" };
+
+        public ToolStripMenuItem TabWidthMenu()
+        {
+            ToolStripMenuItem m = new ToolStripMenuItem("탭 폭");
+            FillTabWidthMenu(m);
+            return m;
+        }
+
+        void FillTabWidthMenu(ToolStripMenuItem m)
+        {
+            m.DropDownItems.Clear();
+            for (int i = 0; i < TabWidthPresets.Length; i++)
+            {
+                int[] pr = TabWidthPresets[i];
+                ToolStripMenuItem it = new ToolStripMenuItem(TabWidthNames[i], null, delegate { SetTabWidth(pr[0], pr[1]); });
+                it.Checked = AppSettings.TabMaxWidth == pr[0] && AppSettings.TabMinWidth == pr[1];
+                m.DropDownItems.Add(it);
+            }
+            m.DropDownItems.Add(new ToolStripSeparator());
+            ToolStripMenuItem fit = new ToolStripMenuItem("이름 길이에 맞추기", null, delegate
+            {
+                AppSettings.TabFitText = !AppSettings.TabFitText;
+                ApplyTabLayout();
+            });
+            fit.Checked = AppSettings.TabFitText;
+            m.DropDownItems.Add(fit);
+            m.DropDownItems.Add(new ToolStripSeparator());
+            ToolStripItem hint = m.DropDownItems.Add("탭 줄에서 Ctrl+마우스 휠로도 조절");
+            hint.Enabled = false;
+            m.DropDownItems.Add("직접 정하기...", null, delegate { ShowSettings(1); });
+        }
+
+        void SetTabWidth(int max, int min)
+        {
+            AppSettings.TabMaxWidth = max;
+            AppSettings.TabMinWidth = min;
+            AppSettings.ClampLook();
+            ApplyTabLayout();
+        }
+
+        // 탭 줄에서 Ctrl+휠
+        public void NudgeTabWidth(int dir)
+        {
+            AppSettings.TabMaxWidth += dir * 20;
+            AppSettings.ClampLook();
+            if (dir < 0 && AppSettings.TabMinWidth > AppSettings.TabMaxWidth - 20) AppSettings.TabMinWidth = Math.Max(AppSettings.TabWidthMin, AppSettings.TabMaxWidth - 20);
+            AppSettings.ClampLook();
+            ApplyTabLayout();
+            FolderView v = ActiveView;
+            if (v != null) v.ShowNotice("탭 폭: " + AppSettings.TabMinWidth + " ~ " + AppSettings.TabMaxWidth + " (Ctrl+휠로 조절)", 3);
+        }
+
+        void ApplyTabLayout()
+        {
+            foreach (PaneControl p in Panes) { p.Strip.ApplyLook(); if (p.ActiveIndex >= 0) p.Strip.EnsureVisible(p.ActiveIndex); }
+        }
+
+        static readonly float[] FontPresets = { 8f, 9f, 10f, 11f, 12f, 14f };
+        static readonly string[] FontPresetNames = { "작게", "보통", "조금 크게", "크게", "아주 크게", "가장 크게" };
+
+        void FillFontMenu(ToolStripMenuItem m)
+        {
+            m.DropDownItems.Clear();
+            bool same = AppSettings.MenuFontSize == AppSettings.TabFontSize && AppSettings.TabFontSize == AppSettings.ListFontSize;
+            for (int i = 0; i < FontPresets.Length; i++)
+            {
+                float pt = FontPresets[i];
+                ToolStripMenuItem it = new ToolStripMenuItem(FontPresetNames[i] + "  (" + pt + "pt)", null, delegate
+                {
+                    AppSettings.MenuFontSize = AppSettings.TabFontSize = AppSettings.ListFontSize = pt;
+                    AppSettings.ClampLook();
+                    ApplyLook();
+                    AppSettings.Save();
+                });
+                it.Checked = same && Math.Abs(AppSettings.MenuFontSize - pt) < 0.01f;
+                m.DropDownItems.Add(it);
+            }
+            m.DropDownItems.Add(new ToolStripSeparator());
+            ToolStripItem cur = m.DropDownItems.Add("지금: 메뉴 " + AppSettings.MenuFontSize + " · 탭 " + AppSettings.TabFontSize + " · 목록 " + AppSettings.ListFontSize + "pt");
+            cur.Enabled = false;
+            m.DropDownItems.Add("메뉴·탭·목록 따로 정하기...", null, delegate { ShowSettings(1); });
+        }
+
+        // 글자 크기·탭 폭을 모든 창에 다시 적용
+        public void ApplyLook()
+        {
+            Ui.ApplyFontSettings();
+            SuspendLayout();
+            try
+            {
+                if (menu.Font != Ui.MenuFont) menu.Font = Ui.MenuFont;
+                if (tools.Font != Ui.MenuFont) tools.Font = Ui.MenuFont;
+                Ui.MenuFonts(menu.Items);
+                Ui.MenuFonts(tools.Items);
+                foreach (PaneControl p in Panes) p.Strip.ApplyLook();
+                foreach (FolderView v in AllViews()) v.ApplyFonts();
+            }
+            finally { ResumeLayout(true); }
+            ApplyTabLayout();
+        }
+
+        // 폴더 색을 바꾼 뒤: 탭 색·목록 아이콘·트리 다시 그림, 바로 저장
+        public void FolderColorsChanged()
+        {
+            foreach (PaneControl p in Panes) p.RefreshTitles();
+            foreach (FolderView v in AllViews()) v.ColorsChanged();
+            SaveSession();
         }
 
         void ShowManual()
@@ -1005,6 +1153,7 @@ namespace QuadPane
             saveTimer.Stop();
             SaveSession();
             FileOps.Changed -= OnFilesChanged;
+            FolderColors.Changed -= FolderColorsChanged;
             foreach (FolderView v in AllViews()) { try { v.Preview.Suspend(); } catch { } }
         }
     }

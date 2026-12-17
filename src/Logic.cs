@@ -33,8 +33,9 @@ namespace QuadPane
             string q = query.Trim();
             string qn = Squash(q);
             int visited = 0;
-            foreach (string root in roots)
+            foreach (string root0 in roots)
             {
+                string root = Net.FixSlashes(root0);
                 if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
                 Queue<KeyValuePair<string, int>> qu = new Queue<KeyValuePair<string, int>>();
                 qu.Enqueue(new KeyValuePair<string, int>(root, 0));
@@ -563,6 +564,10 @@ namespace QuadPane
                 foreach (KeyValuePair<int, string> t in temps)
                     try { MovePath(t.Value, Path.Combine(dir, oldNames[t.Key])); } catch { }
             }
+            // 이름이 바뀐 폴더의 색도 함께 (맞바꾸기·되돌리기 포함)
+            List<KeyValuePair<string, string>> moves = new List<KeyValuePair<string, string>>();
+            foreach (KeyValuePair<string, string> d in done) moves.Add(new KeyValuePair<string, string>(d.Value, d.Key));
+            if (FolderColors.RenamedMany(moves)) FolderColors.RaiseChanged();
             return done;
         }
 

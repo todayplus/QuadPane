@@ -466,7 +466,22 @@ namespace QuadPane
                 list.Add(f);
             }
             if (list.Count == 0) return;
-            RunAsync(owner, Native.FO_MOVE, list.ToArray(), destDir, (ushort)(Native.FOF_ALLOWUNDO | Native.FOF_NOCONFIRMMKDIR), done);
+            // 색을 지정한 폴더를 옮기면 색도 새 위치로 (실제로 옮겨진 것만)
+            List<string> colored = FolderColors.WithColors(list);
+            Action<bool> after = done;
+            if (colored.Count > 0)
+                after = delegate (bool ok)
+                {
+                    List<KeyValuePair<string, string>> moves = new List<KeyValuePair<string, string>>();
+                    foreach (string f in colored)
+                    {
+                        string to = Path.Combine(destDir, Path.GetFileName(f.TrimEnd('\\')));
+                        try { if (!Directory.Exists(f) && Directory.Exists(to)) moves.Add(new KeyValuePair<string, string>(f, to)); } catch { }
+                    }
+                    if (FolderColors.RenamedMany(moves)) FolderColors.RaiseChanged();
+                    if (done != null) done(ok);
+                };
+            RunAsync(owner, Native.FO_MOVE, list.ToArray(), destDir, (ushort)(Native.FOF_ALLOWUNDO | Native.FOF_NOCONFIRMMKDIR), after);
         }
 
         public static void Delete(Control owner, string[] paths, bool permanent, Action<bool> done)
@@ -492,7 +507,9 @@ namespace QuadPane
                 catch { r = -1; }
             }
             if (Changed != null) Changed(new string[] { dir });
-            return r == 0 && !aborted;
+            bool ok = r == 0 && !aborted;
+            if (ok && FolderColors.Renamed(path, target)) FolderColors.RaiseChanged();   // 폴더 색이 새 이름을 따라감
+            return ok;
         }
 
         // ---------- 클립보드 ----------

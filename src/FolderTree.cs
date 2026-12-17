@@ -23,8 +23,8 @@ namespace QuadPane
             HotTracking = true;
             FullRowSelect = true;
             BorderStyle = BorderStyle.None;
-            Font = Ui.Font;
-            ItemHeight = Ui.S(22);
+            Font = Ui.ListFont;
+            ItemHeight = RowHeight();
             Indent = Ui.S(14);
             icons = new ImageList();
             icons.ColorDepth = ColorDepth.Depth32Bit;
@@ -65,12 +65,56 @@ namespace QuadPane
 
         int FolderIcon { get { return Icon("\\dir", delegate { return Shell.TypeIcon("", true, false); }); } }
 
+        // 색을 지정한 폴더는 그 색으로 물들인 폴더 아이콘
+        int ColorImg(string path, int def)
+        {
+            Color c = FolderColors.Get(path);
+            if (c.IsEmpty) return def;
+            return Icon("\\dir#" + c.ToArgb(), delegate
+            {
+                Bitmap b = Shell.TypeIcon("", true, false);
+                if (b == null) { b = new Bitmap(icons.ImageSize.Width, icons.ImageSize.Height); using (Graphics g = Graphics.FromImage(b)) using (SolidBrush br = new SolidBrush(Color.FromArgb(240, 196, 80))) g.FillRectangle(br, 1, b.Height / 4, b.Width - 2, b.Height * 2 / 3); }
+                Bitmap t = IconMirror.Tint(b, c);
+                b.Dispose();
+                return t;
+            });
+        }
+
+        // 보통 폴더 노드 (Name = "d": 색이 바뀌면 아이콘을 다시 고름)
         TreeNode FolderNode(string text, string path, int img)
         {
+            bool plain = img == FolderIcon;
+            if (plain) img = ColorImg(path, img);
             TreeNode n = new TreeNode(text, img, img);
             n.Tag = path;
+            if (plain) n.Name = "d";
             n.Nodes.Add(new TreeNode(""));   // 펼치면 채움
             return n;
+        }
+
+        int RowHeight() { return Math.Max(Ui.S(22), TextRenderer.MeasureText("가Ag", Font).Height + Ui.S(6)); }
+
+        public void ApplyFont()
+        {
+            if (Font != Ui.ListFont) Font = Ui.ListFont;
+            ItemHeight = RowHeight();
+        }
+
+        public void ColorsChanged()
+        {
+            BeginUpdate();
+            try { foreach (TreeNode n in Nodes) Recolor(n); }
+            finally { EndUpdate(); }
+        }
+
+        void Recolor(TreeNode n)
+        {
+            if (n.Name == "d")
+            {
+                int img = ColorImg(n.Tag as string, FolderIcon);
+                if (n.ImageIndex != img) { n.ImageIndex = img; n.SelectedImageIndex = img; }
+            }
+            foreach (TreeNode c in n.Nodes) Recolor(c);
         }
 
         public void BuildRoots()
