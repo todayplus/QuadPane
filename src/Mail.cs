@@ -956,9 +956,10 @@ namespace QuadPane
                     if (progress != null) progress("메일 " + (i + 1) + "/" + emls.Length + " — " + name);
                     MailMessage m;
                     try { m = MailMessage.Load(eml); }
-                    catch (Exception ex) { r.Failed.Add(name + ": 메일을 읽지 못함 (" + ex.Message + ")"); continue; }
+                    catch (PathTooLongException ex) { Program.Log(ex); r.PathTooLong = true; r.Failed.Add(name + ": 메일을 읽지 못함 (경로가 " + eml.Length + "자로 너무 깁니다)"); continue; }
+                    catch (Exception ex) { Program.Log(ex); r.Failed.Add(name + ": 메일을 읽지 못함 (" + ex.Message + ")"); continue; }
                     r.Mails++;
-                    string dir = Path.GetDirectoryName(eml);
+                    string dir = LongIO.DirOf(eml);
                     if (!r.Folders.Contains(dir)) r.Folders.Add(dir);
                     if (pdf)
                     {
@@ -1003,8 +1004,7 @@ namespace QuadPane
                         {
                             try
                             {
-                                if (ad.Length > 240) throw new PathTooLongException();
-                                Directory.CreateDirectory(ad);
+                                LongIO.CreateDir(ad);
                                 bool same;
                                 SaveUnique(ad, a.Name, a.Data, out same);
                                 if (same) r.AttSame++; else r.Att++;
@@ -1024,12 +1024,12 @@ namespace QuadPane
         // 윈도우·.NET은 '폴더 경로 + 파일 이름'이 260자를 넘으면 파일을 만들지 못함 (끝 문자 포함 → 259자까지)
         public const int MaxPath = 259;
 
-        // dir 안에 '이름 + 붙임말 + 확장자'가 한도 안에 들도록 이름 뒤쪽을 자름 (앞의 날짜·보낸 사람은 남김)
+        // dir 안에 '이름 + 붙임말 + 확장자'가 한도 안에 들도록 이름 뒤쪽을 자름 (앞의 날짜·보낸 사람은 남김).
+        // 폴더 경로가 이미 너무 길어 자를 자리가 없으면 이름을 그대로 둠 (긴 경로 방식으로 저장)
         public static string FitName(string dir, string b, string suffix, string ext)
         {
             int room = MaxPath - (dir.TrimEnd('\\').Length + 1) - suffix.Length - ext.Length;
-            if (room < 8) throw new PathTooLongException();
-            if (b.Length <= room) return b;
+            if (room < 8 || b.Length <= room) return b;
             string t = b.Substring(0, room);
             if (t.Length > 0 && char.IsHighSurrogate(t[t.Length - 1])) t = t.Substring(0, t.Length - 1);
             t = t.TrimEnd(' ', '.', '_');
@@ -1048,19 +1048,19 @@ namespace QuadPane
 
         public static void WriteFile(string target, byte[] data)
         {
-            string dir = Path.GetDirectoryName(target);
-            string tmp = Path.Combine(dir ?? "", "~qp" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp");
-            if (WriteHook != null) { WriteHook(target); if (!(dir == null || tmp.Length > MaxPath)) WriteHook(tmp); }
-            if (dir == null || tmp.Length > MaxPath) { File.WriteAllBytes(target, data); return; }
+            string dir = LongIO.DirOf(target);
+            if (dir == null) { LongIO.WriteAll(target, data); return; }
+            string tmp = Path.Combine(dir, "~qp" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp");
+            if (WriteHook != null) { WriteHook(target); WriteHook(tmp); }
             try
             {
-                File.WriteAllBytes(tmp, data);
-                if (File.Exists(target)) File.Delete(target);
-                File.Move(tmp, target);
+                LongIO.WriteAll(tmp, data);
+                if (LongIO.FileExists(target)) LongIO.Delete(target);
+                LongIO.Move(tmp, target);
             }
             catch
             {
-                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                try { if (LongIO.FileExists(tmp)) LongIO.Delete(tmp); } catch { }
                 throw;
             }
         }
@@ -1076,7 +1076,7 @@ namespace QuadPane
             for (int k = 1; k <= 5; k++)
             {
                 string p = Candidate(dir, baseName, ".pdf", k);
-                if (!File.Exists(p)) break;
+                if (!LongIO.FileExists(p)) break;
                 try { if (HtmlPdf.PdfId(p) == hash) return p; } catch { }
             }
             return null;
@@ -1087,7 +1087,7 @@ namespace QuadPane
             for (int k = 1; k < 1000; k++)
             {
                 string p = Candidate(dir, baseName, ext, k);
-                if (!File.Exists(p) && !Directory.Exists(p)) return p;
+                if (!LongIO.FileExists(p) && !LongIO.DirExists(p)) return p;
             }
             throw new IOException("같은 이름의 파일이 너무 많습니다");
         }
@@ -1101,11 +1101,10 @@ namespace QuadPane
             for (int k = 1; k < 1000; k++)
             {
                 string p = Candidate(dir, b, e, k);
-                if (Directory.Exists(p)) continue;
-                if (File.Exists(p))
+                if (LongIO.DirExists(p)) continue;
+                if (LongIO.FileExists(p))
                 {
-                    FileInfo fi = new FileInfo(p);
-                    if (fi.Length == data.Length && SameBytes(p, data)) { same = true; return p; }
+                    if (LongIO.Length(p) == data.Length && SameBytes(p, data)) { same = true; return p; }
                     continue;
                 }
                 WriteFile(p, data);
@@ -1117,7 +1116,7 @@ namespace QuadPane
 
         static bool SameBytes(string path, byte[] data)
         {
-            byte[] b = File.ReadAllBytes(path);
+            byte[] b = LongIO.ReadAll(path);
             if (b.Length != data.Length) return false;
             for (int i = 0; i < b.Length; i++) if (b[i] != data[i]) return false;
             return true;
@@ -1360,7 +1359,7 @@ namespace QuadPane
         // PDF 듀얼뷰어와 같은 방식: 끝 64KB 안의 마지막 /ID 첫 값
         public static string PdfId(string path)
         {
-            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (FileStream fs = LongIO.OpenRead(path))
             {
                 long n = Math.Min(65536, fs.Length);
                 fs.Seek(-n, SeekOrigin.End);

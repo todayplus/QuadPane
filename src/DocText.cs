@@ -23,7 +23,7 @@ namespace QuadPane
 
         static FileStream OpenShared(string path)
         {
-            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return LongIO.OpenRead(path);   // 260자 넘는 경로도 (짧은 경로는 예전과 같음)
         }
 
         public static byte[] ReadAll(string path, long limit)

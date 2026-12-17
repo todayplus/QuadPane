@@ -1925,7 +1925,7 @@ namespace QuadPane
                     if (err != null) { ShowNotice("", 0); Ui.Error(FindForm(), "메일을 저장하지 못했습니다.\n" + err.Message); return; }
                     List<string> dirs = new List<string>(r.Folders);
                     if (r.FirstAttDir != null) dirs.Add(r.FirstAttDir);
-                    if (r.FirstPdf != null && Same(System.IO.Path.GetDirectoryName(r.FirstPdf), here)) pendingSelect = System.IO.Path.GetFileName(r.FirstPdf);
+                    if (r.FirstPdf != null && Same(LongIO.DirOf(r.FirstPdf), here)) pendingSelect = System.IO.Path.GetFileName(r.FirstPdf);
                     FileOps.NotifyChanged(dirs.ToArray());
                     ShowNotice(MailSave.Summary(r), 12);
                     if (r.Simple > 0)
