@@ -128,6 +128,7 @@ namespace QuadPane
         public const int WM_INITMENUPOPUP = 0x117, WM_DRAWITEM = 0x2B, WM_MEASUREITEM = 0x2C, WM_MENUCHAR = 0x120;
 
         public const int LVM_SETIMAGELIST = 0x1003, LVM_GETHEADER = 0x101F, LVM_SETITEMSTATE = 0x102B, LVM_SETCOLUMNWIDTH = 0x101E;
+        public const int LVM_GETCOLUMNWIDTH = 0x101D, WM_HSCROLL = 0x114, WM_SETREDRAW = 0x000B, SB_ENDSCROLL = 8;
         public const int LVSIL_NORMAL = 0, LVSIL_SMALL = 1;
         public const uint LVIF_STATE = 0x8, LVIS_DROPHILITED = 0x8, LVIS_CUT = 0x4;
         public const int HDM_GETITEMW = 0x120B, HDM_SETITEMW = 0x120C;

@@ -61,6 +61,106 @@ namespace QuadPane
         protected override IntPtr SmallList { get { return UseMirror ? IconMirror.SmallHandle : Shell.SmallImageList; } }
         protected override IntPtr LargeList { get { return UseMirror ? IconMirror.LargeHandle : Shell.LargeImageList; } }
 
+        // ---------- '목록' 보기의 칸 너비와 가로 스크롤 ----------
+        // 윈도우 목록 보기는 가로 위치를 점(픽셀)으로 기억하고 스크롤은 칸 단위로 움직여서,
+        // 오른쪽으로 넘겨 둔 채 칸 너비를 바꾸면 위치가 칸 경계와 어긋나 맨 왼쪽으로 가도 첫 칸이 잘림.
+        // 그래서 너비를 바꾸기 전에 맨 앞으로 되돌리고, 어긋난 것이 보이면 바로잡음.
+        public int ListWidth;
+
+        public void SetListWidth(int width)
+        {
+            ListWidth = width;
+            if (!Native.IsWindows || !IsHandleCreated || View != View.List) return;
+            try
+            {
+                int cur = (int)Native.SendMessage(Handle, Native.LVM_GETCOLUMNWIDTH, IntPtr.Zero, IntPtr.Zero);
+                if (cur != width)
+                {
+                    int keep = -1;
+                    if (VirtualListSize > 0 && ListOffset() > 0)
+                    {
+                        try { if (TopItem != null) keep = TopItem.Index; } catch { }
+                        EnsureVisible(0);   // 옛 너비 기준으로 맨 앞으로
+                    }
+                    Native.SendMessage(Handle, Native.LVM_SETCOLUMNWIDTH, IntPtr.Zero, (IntPtr)width);
+                    if (keep > 0 && keep < VirtualListSize) EnsureVisible(keep);   // 보던 곳 근처로
+                }
+            }
+            catch (Exception ex) { Program.Log(ex); }
+            FixListOrigin();
+        }
+
+        // 첫 항목이 화면 왼쪽에서 몇 점 밀려 있는지 (맨 앞이면 0)
+        int ListOffset()
+        {
+            try { return VirtualListSize > 0 ? -GetItemRect(0, ItemBoundsPortion.Entire).Left : 0; }
+            catch { return 0; }
+        }
+
+        // 첫 항목이 칸 경계가 아닌 곳에서 잘려 있음 (몇 점 차이는 여백으로 봄)
+        bool Misaligned()
+        {
+            int off = ListOffset();
+            if (off <= 0) return false;
+            int w = (int)Native.SendMessage(Handle, Native.LVM_GETCOLUMNWIDTH, IntPtr.Zero, IntPtr.Zero);
+            if (w <= 0) return false;
+            int r = off % w, tol = Math.Max(4, (int)Math.Round(6 * Ui.Scale));
+            return r > tol && r < w - tol;
+        }
+
+        bool fixing;
+        DateTime lastRecreate = DateTime.MinValue;
+
+        // 가로 위치가 칸 경계와 어긋났으면 맨 앞으로 되돌림
+        public void FixListOrigin()
+        {
+            if (fixing || !Native.IsWindows || !IsHandleCreated || View != View.List || VirtualListSize == 0) return;
+            fixing = true;
+            try
+            {
+                if (!Misaligned()) return;
+                EnsureVisible(0);
+                if (!Misaligned()) return;
+                // 보기 방식을 잠깐 바꿨다 돌려 위치를 처음으로 (화면 그리기는 멈춘 채)
+                Native.SendMessage(Handle, Native.WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
+                try
+                {
+                    View = View.Details;
+                    View = View.List;
+                    if (ListWidth > 0) Native.SendMessage(Handle, Native.LVM_SETCOLUMNWIDTH, IntPtr.Zero, (IntPtr)ListWidth);
+                    EnsureVisible(0);
+                }
+                finally
+                {
+                    Native.SendMessage(Handle, Native.WM_SETREDRAW, (IntPtr)1, IntPtr.Zero);
+                    Invalidate();
+                }
+                if (!Misaligned()) return;
+                // 그래도 어긋나 있으면 목록 창을 새로 만듦 (마지막 방법, 자주 하지 않음)
+                if ((DateTime.Now - lastRecreate).TotalSeconds < 10) return;
+                lastRecreate = DateTime.Now;
+                Program.Log(new Exception("목록 가로 위치 어긋남 → 목록 다시 만들기 (" + ListOffset() + ")"));
+                RecreateHandle();
+            }
+            catch (Exception ex) { Program.Log(ex); }
+            finally { fixing = false; }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (ListWidth > 0 && View == View.List && Native.IsWindows)
+                try { Native.SendMessage(Handle, Native.LVM_SETCOLUMNWIDTH, IntPtr.Zero, (IntPtr)ListWidth); } catch { }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            // 가로 스크롤을 끝낸 뒤 첫 칸이 잘려 있으면 바로잡음 (스크롤바를 맨 왼쪽으로 끌었을 때 등)
+            if (m.Msg == Native.WM_HSCROLL && ((int)(long)m.WParam & 0xFFFF) == Native.SB_ENDSCROLL && View == View.List && IsHandleCreated)
+                BeginInvoke((MethodInvoker)FixListOrigin);
+        }
+
         public FileListView()
         {
             DoubleBuffered = true;
@@ -870,7 +970,7 @@ namespace QuadPane
                     if (w > max) max = w;
                 }
                 int width = Math.Max(Ui.S(120), Math.Min(Ui.S(460), max + Ui.S(34)));
-                Native.SendMessage(List.Handle, Native.LVM_SETCOLUMNWIDTH, IntPtr.Zero, (IntPtr)width);
+                List.SetListWidth(width);
             }
             catch (Exception ex) { Program.Log(ex); }
         }
