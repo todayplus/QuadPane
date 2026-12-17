@@ -191,19 +191,11 @@ namespace QuadPane
             return -1;
         }
 
-        // 탭 줄 바탕색: 지금 탭의 폴더에 색이 있으면 그 색을 옅게
-        Color BackFor(Color c)
-        {
-            if (c.IsEmpty) return paneActive ? Ui.StripBackActive : Ui.StripBack;
-            return Ui.Blend(c, paneActive ? Color.White : Ui.StripBack, paneActive ? 0.34 : 0.22);
-        }
-
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             EnsureLayout();
-            Color activeColor = Active >= 0 && Active < Tabs.Count ? Tabs[Active].Color : Color.Empty;
-            g.Clear(BackFor(activeColor));
+            g.Clear(paneActive ? Ui.StripBackActive : Ui.StripBack);   // 탭 줄 바탕은 늘 기본색 (색은 그 폴더의 탭에만)
             g.SmoothingMode = SmoothingMode.AntiAlias;
 
             // 창 번호 배지
@@ -249,10 +241,11 @@ namespace QuadPane
             Color tc = Tabs[i].Color;
             if (act)
             {
+                // 지금 탭: 색 폴더면 그 탭만 그 색으로 (다른 색 탭보다 진하게)
                 using (GraphicsPath p = Ui.TabShape(r, Ui.S(6)))
                 {
-                    using (SolidBrush b = new SolidBrush(Ui.NavBack)) g.FillPath(b, p);
-                    using (Pen pen = new Pen(tc.IsEmpty ? Ui.Line : Ui.Blend(tc, Ui.Line, 0.55))) g.DrawPath(pen, p);
+                    using (SolidBrush b = new SolidBrush(tc.IsEmpty ? Ui.NavBack : Ui.Blend(tc, Color.White, 0.42))) g.FillPath(b, p);
+                    using (Pen pen = new Pen(tc.IsEmpty ? Ui.Line : Ui.Blend(tc, Color.Black, 0.75))) g.DrawPath(pen, p);
                 }
                 Color bar = !tc.IsEmpty ? (paneActive ? tc : Ui.Blend(tc, Color.White, 0.6)) : (paneActive ? Ui.Accent : Color.FromArgb(160, 166, 176));
                 int bh = tc.IsEmpty ? Ui.S(2) : Ui.S(3);
@@ -264,7 +257,7 @@ namespace QuadPane
                 if (!tc.IsEmpty)
                 {
                     using (GraphicsPath p = Ui.TabShape(new Rectangle(r.X + Ui.S(1), r.Y + Ui.S(2), r.Width - Ui.S(2), r.Height - Ui.S(4)), Ui.S(6)))
-                    using (SolidBrush b = new SolidBrush(Ui.Blend(tc, Color.White, hov || i == DragTargetTab ? 0.32 : 0.46))) g.FillPath(b, p);
+                    using (SolidBrush b = new SolidBrush(Ui.Blend(tc, Color.White, hov || i == DragTargetTab ? 0.36 : 0.26))) g.FillPath(b, p);
                 }
                 else if (hov || i == DragTargetTab)
                     using (GraphicsPath p = Ui.TabShape(r, Ui.S(6)))

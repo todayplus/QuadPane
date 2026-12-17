@@ -131,7 +131,7 @@ namespace QuadPane
 
             // ---------- 폴더 색 ----------
             y = Ui.S(12);
-            cTabColor = Check(pColor, "색을 지정한 폴더를 열면 그 탭과 탭 줄도 같은 색으로 바꾸기", AppSettings.TabColor, ref y);
+            cTabColor = Check(pColor, "색을 지정한 폴더를 연 탭은 그 탭만 같은 색으로 칠하기", AppSettings.TabColor, ref y);
             cTabInherit = Check(pColor, "그 폴더 안의 하위 폴더로 들어가도 탭 색 유지", AppSettings.TabColorInherit, ref y);
             cTabInherit.Left = Ui.S(34); cTabInherit.Width = Ui.S(460);
             cTabColor.CheckedChanged += delegate { cTabInherit.Enabled = cTabColor.Checked; };
