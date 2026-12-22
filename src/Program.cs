@@ -9,16 +9,17 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("4분할 탐색기 (QuadPane)")]
 [assembly: AssemblyCompany("jkwoo")]
 [assembly: AssemblyCopyright("© 2026 jkwoo")]
-[assembly: AssemblyVersion("1.3.5.0")]
-[assembly: AssemblyFileVersion("1.3.5.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyFileVersion("1.4.0.0")]
 
 namespace QuadPane
 {
     static class Program
     {
         public const string AppName = "4분할 탐색기";
-        public const string Version = "1.3.5";
+        public const string Version = "1.4.0";
         public static SynchronizationContext UiContext;
+        public static string RestartExe;   // 업데이트 뒤 '지금 다시 시작'을 고르면 끝난 뒤 이 파일을 실행
 
         [STAThread]
         static void Main(string[] args)
@@ -38,8 +39,11 @@ namespace QuadPane
             ExtApps.EnsureDefaults();
             FileOps.BeforeChange += PreviewRegistry.ReleaseAll;
             System.Threading.ThreadPool.QueueUserWorkItem(delegate { PreviewTemp.CleanOld(); });
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate { Thread.Sleep(5000); Updater.CleanOld(); });
             Application.Run(new MainForm(args));
             PreviewTemp.CleanMine();
+            if (RestartExe != null)
+                try { System.Diagnostics.Process.Start(RestartExe); } catch (Exception ex) { Log(ex); }
         }
 
         // 화면 스레드에서 실행

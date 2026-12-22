@@ -85,6 +85,73 @@ namespace QuadPane
             saveTimer.Interval = 90000;
             saveTimer.Tick += delegate { if (WindowState != FormWindowState.Minimized) SaveSession(); };
             saveTimer.Start();
+            // 자동 업데이트: 켜고 20초 뒤, 그다음 6시간마다
+            updateTimer = new Timer();
+            updateTimer.Interval = 20000;
+            updateTimer.Tick += delegate
+            {
+                updateTimer.Interval = 6 * 3600 * 1000;
+                if (AppSettings.AutoUpdate && Native.IsWindows) CheckUpdate(false);
+            };
+            updateTimer.Start();
+        }
+
+        // ---------- 자동 업데이트 ----------
+        Timer updateTimer;
+        string promptedVersion, noticedVersion;
+
+        public void CheckUpdate(bool manual)
+        {
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                Updater.Result r = Updater.Run();
+                Program.Post(delegate { UpdateDone(r, manual); });
+            });
+            if (manual) { FolderView v = ActiveView; if (v != null) v.ShowNotice("새 버전을 확인하는 중…", 5); }
+        }
+
+        void UpdateDone(Updater.Result r, bool manual)
+        {
+            if (IsDisposed) return;
+            string ver = r.Release != null && r.Release.Version != null ? "v" + r.Release.Version : "";
+            switch (r.State)
+            {
+                case Updater.State.Latest:
+                    if (manual) Ui.Info(this, "지금 쓰는 v" + Program.Version + "이 최신 버전입니다.");
+                    break;
+                case Updater.State.Applied:
+                case Updater.State.AlreadyApplied:
+                    if (!manual && promptedVersion == ver) break;   // 한 번만 묻기
+                    promptedVersion = ver;
+                    string notes = Updater.Notes(r.Release, 600);
+                    if (Ui.Ask(this, "새 버전 " + ver + "을 받아 두었습니다. (지금 v" + Program.Version + ")\n\n" +
+                        (notes.Length > 0 ? "바뀐 점:\n" + notes + "\n\n" : "") +
+                        "지금 다시 시작할까요? 열린 탭은 그대로 다시 열립니다.\n'아니요'를 누르면 다음에 켤 때 새 버전으로 실행됩니다."))
+                        RestartForUpdate(r.Exe);
+                    else
+                    {
+                        FolderView v = ActiveView;
+                        if (v != null) v.ShowNotice("새 버전 " + ver + " 준비됨 — 다시 켜면 적용됩니다", 10);
+                    }
+                    break;
+                case Updater.State.NotWritable:
+                    if (!manual && noticedVersion == ver) break;
+                    noticedVersion = ver;
+                    if (Ui.Ask(this, "새 버전 " + ver + "이 나왔지만, 프로그램이 있는 폴더에 쓸 수 없어 자동으로 바꾸지 못했습니다.\n" +
+                        Path.GetDirectoryName(r.Exe) + "\n\n설치 프로그램(QuadPane_Setup.exe)으로 설치하면 자동 업데이트가 됩니다.\n릴리스 페이지를 열까요?"))
+                        try { System.Diagnostics.Process.Start(r.Release != null && r.Release.Page != null ? r.Release.Page : Updater.ReleasesPage); } catch { }
+                    break;
+                default:
+                    if (manual) Ui.Error(this, "업데이트를 확인하지 못했습니다.\n\n" + r.Message);
+                    break;
+            }
+        }
+
+        // 정상 종료(탭 저장) 뒤 새 exe 실행
+        void RestartForUpdate(string exe)
+        {
+            Program.RestartExe = exe;
+            Close();
         }
 
         // ---------- 메뉴 ----------
@@ -246,6 +313,7 @@ namespace QuadPane
                 Item("사용설명서", "F1", delegate { ShowManual(); }),
                 Item("단축키", null, delegate { Ui.Info(this, Shortcuts); }),
                 new ToolStripSeparator(),
+                Item("업데이트 확인", null, delegate { CheckUpdate(true); }),
                 Item(Program.AppName + " 정보", null, delegate { ShowAbout(); })
             });
 
@@ -1007,7 +1075,9 @@ namespace QuadPane
                 "4분할 창 · 창마다 탭 · 탭마다 미리보기 창이 있는 파일 탐색기\n\n" +
                 "© 2026 jkwoo. All rights reserved.\n" +
                 "이 프로그램은 있는 그대로 제공되며, 사용으로 생긴 문제에 대해 책임지지 않습니다.\n\n" +
-                "설정 폴더: " + AppSettings.DataDir);
+                "설정 폴더: " + AppSettings.DataDir + "\n" +
+                "설치 위치: " + Path.GetDirectoryName(Updater.ExePath) + "\n" +
+                "자동 업데이트: " + (AppSettings.AutoUpdate ? "켬" : "끔") + " (도움말 → 업데이트 확인)");
         }
 
         const string Shortcuts =

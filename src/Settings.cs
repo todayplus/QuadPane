@@ -70,6 +70,9 @@ namespace QuadPane
         public static int PreviewDelay = 250;
         public static int DefaultView = 2;   // 새 탭 보기 방식 (기본: 목록)
         public static HashSet<string> OwnPreview = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // 윈도우 처리기 대신 직접 그릴 확장자
+        // 새 버전이 나오면 자동으로 받아 바꾸기 (1.4)
+        public static bool AutoUpdate = true;
+
         // 탭 모양·글자 크기 (1.3)
         public static bool TabFitText;                 // 탭 폭을 이름 길이에 맞춤
         public static int TabMaxWidth = 210, TabMinWidth = 96;
@@ -141,6 +144,7 @@ namespace QuadPane
                 ShowSystem = Bool(r, "showSystem", false);
                 UseHandlers = Bool(r, "useHandlers", true);
                 RestoreTabs = Bool(r, "restoreTabs", true);
+                AutoUpdate = Bool(r, "autoUpdate", true);
                 NewTabSame = Bool(r, "newTabSame", true);
                 LinkSplitters = Bool(r, "linkSplitters", true);
                 PreviewDelay = Math.Max(50, Math.Min(3000, Int(r, "previewDelay", 250)));
@@ -263,6 +267,7 @@ namespace QuadPane
                     w.WriteAttributeString("showSystem", ShowSystem ? "1" : "0");
                     w.WriteAttributeString("useHandlers", UseHandlers ? "1" : "0");
                     w.WriteAttributeString("restoreTabs", RestoreTabs ? "1" : "0");
+                    w.WriteAttributeString("autoUpdate", AutoUpdate ? "1" : "0");
                     w.WriteAttributeString("newTabSame", NewTabSame ? "1" : "0");
                     w.WriteAttributeString("linkSplitters", LinkSplitters ? "1" : "0");
                     w.WriteAttributeString("previewDelay", PreviewDelay.ToString(Inv));

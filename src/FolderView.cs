@@ -67,6 +67,12 @@ namespace QuadPane
         // 그래서 너비를 바꾸기 전에 맨 앞으로 되돌리고, 어긋난 것이 보이면 바로잡음.
         public int ListWidth;
 
+        // 정해 둔 너비를 다시 적용 (탭이 보일 때, 아이콘 목록을 바꾼 뒤 등)
+        public void ReapplyListWidth()
+        {
+            if (ListWidth > 0) SetListWidth(ListWidth);
+        }
+
         public void SetListWidth(int width)
         {
             ListWidth = width;
@@ -151,6 +157,12 @@ namespace QuadPane
             base.OnHandleCreated(e);
             if (ListWidth > 0 && View == View.List && Native.IsWindows)
                 try { Native.SendMessage(Handle, Native.LVM_SETCOLUMNWIDTH, IntPtr.Zero, (IntPtr)ListWidth); } catch { }
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (Visible) ReapplyListWidth();
         }
 
         protected override void WndProc(ref Message m)
@@ -961,9 +973,11 @@ namespace QuadPane
         }
 
         // '목록' 보기에서 칸 너비를 가장 긴 이름에 맞춤 (가상 목록은 스스로 재지 못해 이름이 잘림)
+        // '목록' 보기 칸 너비 = 가장 긴 이름에 맞춤.
+        // 목록 창이 아직 없을 때(뒤쪽 탭, 켤 때 되살린 탭)도 계산해 두고, 창이 만들어질 때 적용함
         void UpdateListWidth()
         {
-            if (viewMode != 2 || !Native.IsWindows || !List.IsHandleCreated) return;
+            if (viewMode != 2) return;
             try
             {
                 int max = 0, n = view.Count;
@@ -1518,6 +1532,7 @@ namespace QuadPane
             List.UseMirror = want;
             mirrorGen = IconMirror.Gen;
             List.ApplyImageLists();
+            List.ReapplyListWidth();
             lvCache = new ListViewItem[view.Count];
             try { List.Invalidate(); } catch { }
         }

@@ -33,7 +33,7 @@ namespace QuadPane
 
     class SettingsDialog : Form
     {
-        readonly CheckBox cRestore, cHidden, cSystem, cHandlers, cNewSame, cLink, cViewAll, cTabColor, cTabInherit;
+        readonly CheckBox cRestore, cHidden, cSystem, cHandlers, cNewSame, cLink, cViewAll, cTabColor, cTabInherit, cUpdate;
         readonly ComboBox cbView;
         readonly RadioButton rEqual, rFit;
         readonly NumericUpDown nDelay, nDepth, nMaxW, nMinW, nMenuFont, nTabFont, nListFont;
@@ -82,6 +82,8 @@ namespace QuadPane
             cHandlers = Check(pGen, "윈도우 미리보기 처리기 사용 (워드·엑셀·한글·PDF 등)", AppSettings.UseHandlers, ref y);
             Lbl(pGen, "파일을 고른 뒤 미리보기까지 기다리는 시간 (밀리초):", Ui.S(14), y + Ui.S(4), Ui.S(330));
             nDelay = Num(pGen, 50, 3000, 50, 0, AppSettings.PreviewDelay, Ui.S(350), y, Ui.S(90));
+            y += Ui.S(40);
+            cUpdate = Check(pGen, "새 버전이 나오면 자동으로 받아 바꾸기 (GitHub 릴리스 확인)", AppSettings.AutoUpdate, ref y);
 
             // ---------- 탭·글자 크기 ----------
             y = Ui.S(12);
@@ -226,6 +228,7 @@ namespace QuadPane
             AppSettings.ShowHidden = cHidden.Checked;
             AppSettings.ShowSystem = cSystem.Checked;
             AppSettings.UseHandlers = cHandlers.Checked;
+            AppSettings.AutoUpdate = cUpdate.Checked;
             AppSettings.PreviewDelay = (int)nDelay.Value;
             AppSettings.DefaultView = Math.Max(0, cbView.SelectedIndex);
             AppSettings.CaseDepth = (int)nDepth.Value;
