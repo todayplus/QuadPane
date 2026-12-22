@@ -323,6 +323,10 @@ namespace QuadPane
             bView.Click += delegate { ShowViewMenu(bView, new Point(0, bView.Height)); };
             addr.KeyDown += AddrKeyDown;
             addr.DropDown += delegate { FillAddrDrop(); };
+            // 칸 크기가 바뀌거나(창·분할선) 입력을 마치면 글자 위치를 다시 맞춤
+            addr.SizeChanged += delegate { FitAddrScroll(); };
+            addr.Leave += delegate { if (IsHandleCreated) BeginInvoke((MethodInvoker)FitAddrScroll); };
+            addr.DropDownClosed += delegate { if (IsHandleCreated) BeginInvoke((MethodInvoker)FitAddrScroll); };
             addr.SelectionChangeCommitted += delegate
             {
                 AddrItem it = addr.SelectedItem as AddrItem;
@@ -1251,7 +1255,34 @@ namespace QuadPane
         void UpdateAddress(bool force)
         {
             if (force || !addr.Focused) addr.Text = DisplayPath;
-            try { addr.SelectionStart = addr.Text.Length; } catch { }
+            if (addr.Focused) { try { addr.SelectionStart = addr.Text.Length; } catch { } }
+            else FitAddrScroll();
+        }
+
+        // 주소줄 글자 위치: 칸에 다 들어가면 맨 앞부터, 넘치면 끝(지금 폴더 이름)이 보이게.
+        // 윈도우 입력 칸은 뒤로 밀린 위치를 기억해서, 좁을 때 밀린 채로 칸이 넓어지면 앞부분이 잘려 보였음
+        void FitAddrScroll()
+        {
+            if (!addr.IsHandleCreated || addr.Focused || addr.DroppedDown) return;
+            try
+            {
+                string t = addr.Text ?? "";
+                int avail = addr.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - Ui.S(8);
+                bool over = TextRenderer.MeasureText(t, addr.Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width > avail;
+                CaretTo(0);                    // 먼저 맨 앞으로 (밀려 있던 위치 되돌림)
+                if (over) CaretTo(t.Length);   // 넘치면 끝이 보이게
+            }
+            catch { }
+        }
+
+        void CaretTo(int pos)
+        {
+            addr.Select(pos, 0);
+            if (!Native.IsWindows) return;
+            IntPtr edit = Native.FindWindowEx(addr.Handle, IntPtr.Zero, "Edit", null);
+            if (edit == IntPtr.Zero) return;
+            Native.SendMessage(edit, Native.EM_SETSEL, (IntPtr)pos, (IntPtr)pos);
+            Native.SendMessage(edit, Native.EM_SCROLLCARET, IntPtr.Zero, IntPtr.Zero);
         }
 
         void UpdateNavButtons()
