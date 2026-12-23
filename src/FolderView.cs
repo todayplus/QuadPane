@@ -181,8 +181,23 @@ namespace QuadPane
             if (Visible) ReapplyListWidth();
         }
 
+        // 휠(가운데 버튼) 클릭: 목록 컨트롤에 넘기지 않고 뗄 때 한 번 알림 (빨리 두 번 눌러 생기는 두 번 클릭 메시지도 한 번 누름으로)
+        public event Action<Point, bool> MiddleClicked;
+        const int WM_MBUTTONDOWN = 0x0207, WM_MBUTTONUP = 0x0208, WM_MBUTTONDBLCLK = 0x0209;
+        bool midDown;
+
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == WM_MBUTTONDOWN || m.Msg == WM_MBUTTONDBLCLK) { midDown = true; return; }
+            if (m.Msg == WM_MBUTTONUP)
+            {
+                if (!midDown) return;
+                midDown = false;
+                long lp = (long)m.LParam;
+                Point pt = new Point((short)(lp & 0xFFFF), (short)((lp >> 16) & 0xFFFF));
+                if (ClientRectangle.Contains(pt) && MiddleClicked != null) MiddleClicked(pt, (Control.ModifierKeys & Keys.Control) != 0);
+                return;
+            }
             base.WndProc(ref m);
             // 가로 스크롤을 끝낸 뒤 첫 칸이 잘려 있으면 바로잡음 (스크롤바를 맨 왼쪽으로 끌었을 때 등)
             if (m.Msg == Native.WM_HSCROLL && ((int)(long)m.WParam & 0xFFFF) == Native.SB_ENDSCROLL && View == View.List && IsHandleCreated)
@@ -254,6 +269,7 @@ namespace QuadPane
         bool previewOn = true; double previewRatio = 0.42;
         FileSystemWatcher watcher;
         bool dirty, loading;
+        string loadingPath;   // 불러오는 중인 폴더 (GoUp 기준)
         readonly System.Windows.Forms.Timer refreshTimer, previewTimer, filterTimer, refocusTimer;
         string pendingSelect; bool pendingRename;
         int loadGen;
@@ -459,6 +475,7 @@ namespace QuadPane
             List.VirtualItemsSelectionRangeChanged += delegate { OnSelChanged(); };
             List.MouseDoubleClick += OnListDoubleClick;
             List.MouseUp += OnListMouseUp;
+            List.MiddleClicked += delegate (Point pt, bool ctrl) { lastListUse = DateTime.Now; ListMiddleClick(pt, ctrl); };
             List.MouseDown += delegate { lastListUse = DateTime.Now; CommitRename(true); };
             List.KeyDown += delegate { lastListUse = DateTime.Now; };
             List.MouseWheel += delegate { CommitRename(true); };
@@ -509,7 +526,7 @@ namespace QuadPane
         public TabState GetState()
         {
             TabState t = new TabState();
-            t.Path = path ?? PC;
+            t.Path = path ?? loadingPath ?? PC;
             t.Preview = previewOn;
             t.PreviewRatio = previewRatio;
             t.SortCol = sortCol;
@@ -752,13 +769,15 @@ namespace QuadPane
 
         public void GoUp()
         {
-            if (path == null || path == PC) return;
-            if (Net.IsServerRoot(path)) { Navigate(PC, true, null); return; }
-            if (Net.IsShareRoot(path)) { Navigate(@"\\" + Net.Server(path), true, path.TrimEnd('\\')); return; }
+            // 아직 불러오는 중이면 불러오는 폴더 기준으로 (휠 클릭·Backspace를 빨리 여러 번 눌러도 그만큼 올라감)
+            string cur = loading && loadingPath != null ? loadingPath : path;
+            if (cur == null || cur == PC) return;
+            if (Net.IsServerRoot(cur)) { Navigate(PC, true, null); return; }
+            if (Net.IsShareRoot(cur)) { Navigate(@"\\" + Net.Server(cur), true, cur.TrimEnd('\\')); return; }
             DirectoryInfo parent = null;
-            try { parent = Directory.GetParent(path); } catch { }
-            if (parent == null) Navigate(PC, true, path);
-            else Navigate(parent.FullName, true, System.IO.Path.GetFileName(path.TrimEnd('\\')));
+            try { parent = Directory.GetParent(cur); } catch { }
+            if (parent == null) Navigate(PC, true, cur);
+            else Navigate(parent.FullName, true, System.IO.Path.GetFileName(cur.TrimEnd('\\')));
         }
 
         public void Reload(bool keepSel)
@@ -779,6 +798,7 @@ namespace QuadPane
         {
             int gen = ++loadGen;
             loading = true;
+            loadingPath = np;
             if (!Same(np, path)) stLeft.Text = "불러오는 중...";
             bool showHidden = AppSettings.ShowHidden, showSystem = AppSettings.ShowSystem;
             ThreadPool.QueueUserWorkItem(delegate
@@ -908,6 +928,7 @@ namespace QuadPane
         void ApplyLoad(string np, List<FileItem> items, string err, long free)
         {
             loading = false;
+            loadingPath = null;
             bool samePath = Same(np, path);
             HashSet<string> sel = null; string focusPath = null; int top = -1;
             if (samePath)
@@ -1510,6 +1531,7 @@ namespace QuadPane
                 tree = new FolderTree();
                 tree.Dock = DockStyle.Fill;
                 tree.FolderPicked += delegate (string p) { if (!string.Equals(p, path, StringComparison.OrdinalIgnoreCase)) Navigate(p, true, null); };
+                tree.MiddleClicked += TreeMiddleClick;
                 treePanel.Controls.Add(tree);
             }
             if (on)
@@ -1878,16 +1900,46 @@ namespace QuadPane
             Reload(true);
         }
 
+        // ---------- 휠(가운데 버튼) 클릭 ----------
+        // 그냥 누르면 상위 폴더로 (위쪽 화살표 단추와 같음).
+        // Ctrl을 누른 채 폴더를 누르면 그 폴더를 새 탭으로 엽니다 (v1.4.1까지는 휠 클릭이 이 기능).
+        internal void ListMiddleClick(Point pt, bool ctrl)
+        {
+            if (ctrl)
+            {
+                ListViewHitTestInfo mh = null;
+                try { mh = List.HitTest(pt); } catch { }
+                if (mh != null && mh.Item != null && mh.Item.Index < view.Count && view[mh.Item.Index].IsDir)
+                    main.OpenNewTab(Pane, view[mh.Item.Index].Path, false);
+                return;
+            }
+            WheelUp();
+        }
+
+        void TreeMiddleClick(string nodePath, bool ctrl)
+        {
+            if (ctrl)
+            {
+                if (nodePath != null && nodePath != PC) main.OpenNewTab(Pane, nodePath, false);
+                return;
+            }
+            WheelUp();
+        }
+
+        void WheelUp()
+        {
+            if (renameItem != null) { CommitRename(true); return; }   // 이름 바꾸는 중이면 바꾼 이름만 적용
+            GoUp();
+            FocusList();
+        }
+
         // ---------- 마우스 오른쪽 메뉴 ----------
         void OnListMouseUp(object sender, MouseEventArgs e)
         {
             if (e.Button == MouseButtons.Middle)
             {
-                // 가운데 버튼으로 폴더를 누르면 새 탭으로 열기
-                ListViewHitTestInfo mh = null;
-                try { mh = List.HitTest(e.Location); } catch { }
-                if (mh != null && mh.Item != null && mh.Item.Index < view.Count && view[mh.Item.Index].IsDir)
-                    main.OpenNewTab(Pane, view[mh.Item.Index].Path, false);
+                // 윈도우에서는 FileListView.WndProc가 가운데 버튼을 먼저 받아 처리하므로 여기 오지 않음 (다른 환경 대비)
+                ListMiddleClick(e.Location, (Control.ModifierKeys & Keys.Control) != 0);
                 return;
             }
             if (e.Button != MouseButtons.Right) return;

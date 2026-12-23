@@ -14,6 +14,29 @@ namespace QuadPane
         TreeNode favRoot, pcRoot;
         bool syncing;
         public event Action<string> FolderPicked;
+        // 휠(가운데 버튼) 클릭: (누른 자리의 폴더 경로 또는 null, Ctrl 눌림)
+        public event Action<string, bool> MiddleClicked;
+        const int WM_MBUTTONDOWN = 0x0207, WM_MBUTTONUP = 0x0208, WM_MBUTTONDBLCLK = 0x0209;
+        bool midDown;
+
+        // 가운데 버튼은 트리 컨트롤에 넘기지 않고 여기서 처리 (빨리 두 번 누르면 오는 두 번 클릭 메시지도 한 번 누름으로)
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_MBUTTONDOWN || m.Msg == WM_MBUTTONDBLCLK) { midDown = true; return; }
+            if (m.Msg == WM_MBUTTONUP)
+            {
+                if (!midDown) return;
+                midDown = false;
+                long lp = (long)m.LParam;
+                int x = (short)(lp & 0xFFFF), y = (short)((lp >> 16) & 0xFFFF);
+                if (!ClientRectangle.Contains(x, y)) return;
+                string p = null;
+                try { TreeNode n = GetNodeAt(x, y); if (n != null) p = n.Tag as string; } catch { }
+                if (MiddleClicked != null) MiddleClicked(p, (Control.ModifierKeys & Keys.Control) != 0);
+                return;
+            }
+            base.WndProc(ref m);
+        }
 
         public FolderTree()
         {

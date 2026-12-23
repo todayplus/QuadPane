@@ -9,15 +9,15 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("4분할 탐색기 (QuadPane)")]
 [assembly: AssemblyCompany("jkwoo")]
 [assembly: AssemblyCopyright("© 2026 jkwoo")]
-[assembly: AssemblyVersion("1.4.1.0")]
-[assembly: AssemblyFileVersion("1.4.1.0")]
+[assembly: AssemblyVersion("1.4.2.0")]
+[assembly: AssemblyFileVersion("1.4.2.0")]
 
 namespace QuadPane
 {
     static class Program
     {
         public const string AppName = "4분할 탐색기";
-        public const string Version = "1.4.1";
+        public const string Version = "1.4.2";
         public static SynchronizationContext UiContext;
         public static string RestartExe;   // 업데이트 뒤 '지금 다시 시작'을 고르면 끝난 뒤 이 파일을 실행
 
