@@ -18,6 +18,14 @@ namespace QuadPane
         int hover = -1; bool hoverClose, hoverPlus, pressClose;
         int scroll;
         int dragIndex = -1; Point downAt; bool dragging;
+        bool dragOut;                 // 탭을 탭 줄 밖(다른 창)으로 끄는 중
+        Point dragPt;                 // 끄는 중 마지막 마우스 위치 (이 탭 줄 기준)
+        readonly Timer dragTimer = new Timer();   // 끄는 중 가장자리에서 탭 줄 자동 넘김
+        TabGhost ghost;
+        bool overflow;                // 탭이 넘쳐 ‹ › ▾ 단추를 보이는 중
+        int hoverNav = -1;            // 0 ‹, 1 ›, 2 ▾
+        readonly Timer repeatTimer = new Timer();
+        int repeatDir;
         readonly ToolTip tip = new ToolTip();
         string tipText;
         readonly Timer dragHoverTimer = new Timer();
@@ -30,7 +38,10 @@ namespace QuadPane
         public event EventHandler StripMouseDown;
         public event DragEventHandler TabDragOver, TabDragDrop;
         public event Action<int> WidthWheel;   // Ctrl+휠: +1 넓게, -1 좁게
+        // 탭을 탭 줄 밖으로 끌 때: (탭 번호, 화면 좌표, 0 끄는 중 / 1 놓음 / 2 취소) → 놓을 수 있는 창 위인지
+        public event Func<int, Point, int, bool> TabDragOut;
         public int DragTargetTab = -1;
+        int dropMarker = -1;          // 다른 창에서 끌어온 탭이 들어갈 자리 (-1 없음)
         // 탭마다 왼쪽 위치·폭 (스크롤 전, 배지 오른쪽 기준)
         int[] xs = new int[0], ws = new int[0];
         int total;
@@ -49,6 +60,19 @@ namespace QuadPane
             {
                 dragHoverTimer.Stop();
                 if (dragHoverTab >= 0 && dragHoverTab < Tabs.Count && dragHoverTab != Active && TabClicked != null) TabClicked(dragHoverTab);
+            };
+            repeatTimer.Tick += delegate
+            {
+                repeatTimer.Interval = 90;
+                if ((MouseButtons & MouseButtons.Left) == 0) { repeatTimer.Stop(); return; }
+                Step(repeatDir);
+            };
+            dragTimer.Interval = 50;
+            dragTimer.Tick += delegate
+            {
+                if (!dragging || dragIndex < 0) { dragTimer.Stop(); return; }
+                if ((MouseButtons & MouseButtons.Left) == 0) { EndDrag(false); return; }
+                DragTo(dragPt, true);
             };
         }
 
@@ -93,7 +117,12 @@ namespace QuadPane
             }
         }
         int PlusW { get { return Ui.S(30); } }
-        int Avail { get { return Math.Max(10, Width - BadgeW - PlusW - Ui.S(4)); } }
+        int NavW { get { return Ui.S(22); } }
+        int AvailFor(bool ov) { return Math.Max(10, Width - BadgeW - PlusW - (ov ? 3 * NavW : 0) - Ui.S(4)); }
+        int Avail { get { EnsureLayout(); return AvailFor(overflow); } }
+        // 탭이 그려지는 오른쪽 끝 (넘치면 ‹ › ▾ 단추 앞까지)
+        int TabsRight { get { EnsureLayout(); return overflow ? Width - PlusW - 3 * NavW - Ui.S(2) : Width - PlusW + Ui.S(4); } }
+        public bool Overflowing { get { EnsureLayout(); return overflow; } }
 
         int TextW(string t)
         {
@@ -112,10 +141,18 @@ namespace QuadPane
             int n = Tabs.Count;
             if (!layoutDirty && xs.Length == n) return;
             layoutDirty = false;
+            overflow = false;
+            LayoutWith(AvailFor(false));
+            // 다 들어가지 않으면 ‹ › ▾ 단추 자리를 빼고 다시 (탭 폭은 이미 최소라 계속 넘침)
+            if (total > AvailFor(false)) { overflow = true; LayoutWith(AvailFor(true)); }
+        }
+
+        void LayoutWith(int avail)
+        {
+            int n = Tabs.Count;
             xs = new int[n]; ws = new int[n];
             total = 0;
             if (n == 0) return;
-            int avail = Avail;
             int maxW = Ui.S(AppSettings.TabMaxWidth);
             int minW = Math.Min(maxW, Ui.S(AppSettings.TabMinWidth));
             if (!AppSettings.TabFitText)
@@ -151,6 +188,94 @@ namespace QuadPane
         }
 
         int MaxScroll { get { EnsureLayout(); return Math.Max(0, total - Avail); } }
+        public int ScrollPos { get { return scroll; } }
+
+        Rectangle NavRect(int k)
+        {
+            return new Rectangle(Width - PlusW - (3 - k) * NavW, Ui.S(5), NavW, Height - Ui.S(8));
+        }
+
+        int HitNav(Point p)
+        {
+            if (!Overflowing) return -1;
+            for (int k = 0; k < 3; k++) if (NavRect(k).Contains(p)) return k;
+            return -1;
+        }
+
+        // ‹ ›: 가려진 앞·뒤 탭이 한 개씩 다 보이도록 넘김
+        void Step(int dir)
+        {
+            EnsureLayout();
+            int av = Avail, old = scroll;
+            if (dir < 0)
+            {
+                int s = 0;
+                for (int i = 0; i < xs.Length; i++) if (xs[i] < scroll) s = xs[i];
+                scroll = s;
+            }
+            else
+            {
+                for (int i = 0; i < xs.Length; i++)
+                    if (xs[i] + ws[i] > scroll + av + Ui.S(2)) { scroll = xs[i] + ws[i] - av; break; }
+            }
+            scroll = Math.Max(0, Math.Min(MaxScroll, scroll));
+            if (scroll != old) Invalidate();
+        }
+
+        ContextMenuStrip tabList;   // 지금 열린 모든 탭 목록 (시험용으로도 씀)
+        void ShowTabList()
+        {
+            ContextMenuStrip m = Ui.NewMenu();
+            tabList = m;
+            m.ShowItemToolTips = true;
+            List<Bitmap> bmps = new List<Bitmap>();
+            for (int i = 0; i < Tabs.Count; i++)
+            {
+                int k = i;
+                ToolStripMenuItem it = new ToolStripMenuItem((Tabs[i].Title ?? "").Replace("&", "&&"), null, delegate
+                {
+                    if (TabClicked != null) TabClicked(k);
+                    EnsureVisible(k);
+                });
+                it.ToolTipText = Tabs[i].Tip;
+                it.Checked = i == Active;
+                if (!Tabs[i].Color.IsEmpty) { Bitmap b = FolderColors.Swatch(Tabs[i].Color, Ui.S(14)); bmps.Add(b); it.Image = b; }
+                m.Items.Add(it);
+            }
+            m.Closed += delegate
+            {
+                BeginInvoke((MethodInvoker)delegate { if (tabList == m) tabList = null; m.Dispose(); foreach (Bitmap b in bmps) b.Dispose(); });
+                hoverNav = -1; Invalidate();
+            };
+            Rectangle r = NavRect(2);
+            m.Show(this, new Point(r.Right, r.Bottom), ToolStripDropDownDirection.BelowLeft);
+        }
+
+        // 다른 창에서 끌어온 탭이 들어갈 자리 (탭 줄 기준 x) → 탭 번호
+        public int InsertIndexAt(int x)
+        {
+            EnsureLayout();
+            int v = x - BadgeW + scroll;
+            for (int i = 0; i < xs.Length; i++) if (v < xs[i] + ws[i] / 2) return i;
+            return xs.Length;
+        }
+
+        public int DropMarker
+        {
+            get { return dropMarker; }
+            set { if (dropMarker != value) { dropMarker = value; Invalidate(); } }
+        }
+
+        // 끌고 있는 탭이 가장자리 가까이 있으면 탭 줄을 조금씩 넘김
+        public void EdgeScroll(int x)
+        {
+            if (!Overflowing) return;
+            int old = scroll, zone = Ui.S(28), step = Ui.S(14);
+            if (x < BadgeW + zone) scroll -= step;
+            else if (x > TabsRight - zone) scroll += step;
+            scroll = Math.Max(0, Math.Min(MaxScroll, scroll));
+            if (scroll != old) Invalidate();
+        }
 
         Rectangle TabRect(int i)
         {
@@ -169,7 +294,7 @@ namespace QuadPane
 
         Rectangle PlusRect()
         {
-            int x = Tabs.Count == 0 ? BadgeW : Math.Min(TabRect(Tabs.Count - 1).Right + Ui.S(4), Width - PlusW);
+            int x = Tabs.Count == 0 ? BadgeW : Overflowing ? Width - PlusW + Ui.S(2) : Math.Min(TabRect(Tabs.Count - 1).Right + Ui.S(4), Width - PlusW);
             return new Rectangle(x, Ui.S(5), PlusW - Ui.S(4), Height - Ui.S(8));
         }
 
@@ -186,7 +311,7 @@ namespace QuadPane
 
         int HitTab(Point p)
         {
-            if (p.X < BadgeW || p.X > Width - PlusW + Ui.S(2) && MaxScroll > 0) return -1;
+            if (p.X < BadgeW || p.X >= TabsRight) return -1;
             for (int i = 0; i < Tabs.Count; i++) if (TabRect(i).Contains(p)) return i;
             return -1;
         }
@@ -205,13 +330,40 @@ namespace QuadPane
             TextRenderer.DrawText(g, PaneNumber.ToString(), Ui.TabBoldFont, br, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
             Region old = g.Clip;
-            g.SetClip(new Rectangle(BadgeW - Ui.S(2), 0, Width - BadgeW - PlusW + Ui.S(6), Height));
+            int tabsRight = TabsRight;
+            if (dropMarker >= 0)
+                using (SolidBrush b = new SolidBrush(Ui.Blend(Ui.Accent, paneActive ? Ui.StripBackActive : Ui.StripBack, 0.16)))
+                    g.FillRectangle(b, BadgeW - Ui.S(2), 0, tabsRight - BadgeW + Ui.S(2), Height - 1);
+            g.SetClip(new Rectangle(BadgeW - Ui.S(2), 0, tabsRight - BadgeW + Ui.S(2), Height));
             for (int i = 0; i < Tabs.Count; i++)
             {
                 if (i == Active) continue;
                 DrawTab(g, i);
             }
             if (Active >= 0 && Active < Tabs.Count) DrawTab(g, Active);
+            // 가려진 탭이 있는 쪽 끝을 흐리게 (탭이 더 있다는 표시)
+            if (overflow)
+            {
+                Color bg = paneActive ? Ui.StripBackActive : Ui.StripBack;
+                int fw = Ui.S(18);
+                if (scroll > 0)
+                    using (LinearGradientBrush lb = new LinearGradientBrush(new Rectangle(BadgeW - Ui.S(2), 0, fw, Height), bg, Color.FromArgb(0, bg), LinearGradientMode.Horizontal))
+                        g.FillRectangle(lb, BadgeW - Ui.S(2), 0, fw, Height - 1);
+                if (scroll < MaxScroll)
+                    using (LinearGradientBrush lb = new LinearGradientBrush(new Rectangle(tabsRight - fw, 0, fw, Height), Color.FromArgb(0, bg), bg, LinearGradientMode.Horizontal))
+                        g.FillRectangle(lb, tabsRight - fw + 1, 0, fw, Height - 1);
+            }
+            // 다른 창에서 끌어온 탭이 들어갈 자리
+            if (dropMarker >= 0)
+            {
+                int mx = BadgeW + (dropMarker < xs.Length ? xs[dropMarker] : total) - scroll - Ui.S(2);
+                mx = Math.Max(BadgeW, Math.Min(tabsRight - Ui.S(3), mx));
+                using (SolidBrush b = new SolidBrush(Ui.Accent))
+                {
+                    g.FillRectangle(b, mx, Ui.S(5), Ui.S(3), Height - Ui.S(8));
+                    g.FillPolygon(b, new Point[] { new Point(mx - Ui.S(4), Ui.S(3)), new Point(mx + Ui.S(7), Ui.S(3)), new Point(mx + Ui.S(1) + 1, Ui.S(9)) });
+                }
+            }
             g.Clip = old;
 
             // 아래 경계선 (활성 탭 아래는 비움)
@@ -227,6 +379,19 @@ namespace QuadPane
                 else g.DrawLine(pen, 0, y, Width, y);
             }
 
+            if (overflow)
+            {
+                string[] gl = { Ui.G("\uE96F", "‹"), Ui.G("\uE970", "›"), Ui.G("\uE96E", "▾") };
+                bool[] en = { scroll > 0, scroll < MaxScroll, true };
+                for (int k = 0; k < 3; k++)
+                {
+                    Rectangle nr = NavRect(k);
+                    if (hoverNav == k && en[k])
+                        using (GraphicsPath p = Ui.RoundRect(nr, Ui.S(4))) using (SolidBrush b = new SolidBrush(Ui.Hover)) g.FillPath(b, p);
+                    TextRenderer.DrawText(g, gl[k], Ui.HasGlyphs ? Ui.GlyphFont : Ui.BoldFont, nr, en[k] ? Color.FromArgb(50, 54, 62) : Color.FromArgb(178, 182, 190),
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                }
+            }
             Rectangle pr = PlusRect();
             if (hoverPlus) using (GraphicsPath p = Ui.RoundRect(pr, Ui.S(4))) using (SolidBrush b = new SolidBrush(Ui.Hover)) g.FillPath(b, p);
             TextRenderer.DrawText(g, Ui.G("", "+"), Ui.HasGlyphs ? Ui.GlyphFont : Ui.BoldFont, pr, Color.FromArgb(60, 64, 72),
@@ -290,41 +455,104 @@ namespace QuadPane
             base.OnMouseMove(e);
             if (dragIndex >= 0 && e.Button == MouseButtons.Left)
             {
-                if (!dragging && Math.Abs(e.X - downAt.X) > Ui.S(6)) dragging = true;
+                if (!dragging && (Math.Abs(e.X - downAt.X) > Ui.S(6) || Math.Abs(e.Y - downAt.Y) > Ui.S(8)))
+                {
+                    dragging = true;
+                    dragTimer.Start();
+                }
                 if (dragging)
                 {
-                    // 옆 탭의 가운데를 넘으면 한 칸씩 옮김 (폭이 달라도 흔들리지 않게)
-                    for (int guard = 0; guard < 64 && TabMoved != null; guard++)
-                    {
-                        EnsureLayout();
-                        int x = e.X - BadgeW + scroll;
-                        int to = -1;
-                        if (dragIndex + 1 < Tabs.Count && x > xs[dragIndex + 1] + ws[dragIndex + 1] / 2) to = dragIndex + 1;
-                        else if (dragIndex > 0 && x < xs[dragIndex - 1] + ws[dragIndex - 1] / 2) to = dragIndex - 1;
-                        if (to < 0) break;
-                        TabMoved(dragIndex, to);
-                        dragIndex = to;
-                        layoutDirty = true;
-                    }
+                    DragTo(e.Location, false);
                     return;
                 }
             }
             int h = HitTab(e.Location);
+            int hn = HitNav(e.Location);
             bool hc = h >= 0 && ShowsClose(TabRect(h)) && CloseRect(TabRect(h)).Contains(e.Location);
             bool hp = PlusRect().Contains(e.Location);
-            if (h != hover || hc != hoverClose || hp != hoverPlus)
+            if (h != hover || hc != hoverClose || hp != hoverPlus || hn != hoverNav)
             {
-                hover = h; hoverClose = hc; hoverPlus = hp;
+                hover = h; hoverClose = hc; hoverPlus = hp; hoverNav = hn;
                 Invalidate();
             }
-            string t = h >= 0 ? Tabs[h].Tip : (hp ? "새 탭 (Ctrl+T)" : null);
+            string t = h >= 0 ? Tabs[h].Tip : hp ? "새 탭 (Ctrl+T)" : hn == 0 ? "앞쪽 탭 보기" : hn == 1 ? "뒤쪽 탭 보기" : hn == 2 ? "모든 탭 목록" : null;
             if (t != tipText) { tipText = t; tip.SetToolTip(this, t); }
+        }
+
+        // 끄는 중: 이 탭 줄 안이면 자리 바꾸기, 밖이면 다른 창으로 옮길 자리 표시
+        void DragTo(Point pt, bool tick)
+        {
+            dragPt = pt;
+            Rectangle own = ClientRectangle;
+            own.Inflate(0, Ui.S(10));
+            if (own.Contains(pt) || TabDragOut == null)
+            {
+                if (dragOut) { dragOut = false; HideGhost(); TabDragOut(dragIndex, Point.Empty, 2); Cursor.Current = Cursors.Default; }
+                if (tick) EdgeScroll(pt.X);
+                // 옆 탭의 가운데를 넘으면 한 칸씩 옮김 (폭이 달라도 흔들리지 않게)
+                for (int guard = 0; guard < 64 && TabMoved != null; guard++)
+                {
+                    EnsureLayout();
+                    int x = pt.X - BadgeW + scroll;
+                    int to = -1;
+                    if (dragIndex + 1 < Tabs.Count && x > xs[dragIndex + 1] + ws[dragIndex + 1] / 2) to = dragIndex + 1;
+                    else if (dragIndex > 0 && x < xs[dragIndex - 1] + ws[dragIndex - 1] / 2) to = dragIndex - 1;
+                    if (to < 0) break;
+                    TabMoved(dragIndex, to);
+                    dragIndex = to;
+                    layoutDirty = true;
+                }
+                return;
+            }
+            dragOut = true;
+            bool ok = TabDragOut(dragIndex, PointToScreen(pt), tick ? 3 : 0);
+            ShowGhost(PointToScreen(pt), ok);
+            Cursor.Current = ok ? Cursors.Default : Cursors.No;
+        }
+
+        void EndDrag(bool drop)
+        {
+            dragTimer.Stop();
+            HideGhost();
+            bool wasOut = dragOut;
+            int idx = dragIndex;
+            Point at = PointToScreen(dragPt);
+            dragOut = false; dragging = false; dragIndex = -1;
+            if (wasOut && TabDragOut != null)
+            {
+                TabDragOut(idx, at, 2);
+                if (drop) TabDragOut(idx, at, 1);
+            }
+            Cursor.Current = Cursors.Default;
+        }
+
+        void ShowGhost(Point screen, bool ok)
+        {
+            if (dragIndex < 0 || dragIndex >= Tabs.Count) return;
+            if (ghost == null || ghost.IsDisposed) ghost = new TabGhost();
+            ghost.SetTab(Tabs[dragIndex].Title, Tabs[dragIndex].Color, ok);
+            ghost.Location = new Point(screen.X + Ui.S(14), screen.Y + Ui.S(10));
+            if (!ghost.Visible) ghost.Show();
+        }
+
+        void HideGhost()
+        {
+            if (ghost != null && !ghost.IsDisposed && ghost.Visible) ghost.Hide();
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            // 마우스를 다른 곳이 가져갔으면 (버튼을 뗀 경우는 OnMouseUp이 처리) 끌기 취소
+            if (dragging && (MouseButtons & MouseButtons.Left) != 0) EndDrag(false);
+            else if (dragging) BeginInvoke((MethodInvoker)delegate { if (dragging && (MouseButtons & MouseButtons.Left) == 0) EndDrag(false); });
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
             hover = -1; hoverClose = hoverPlus = false;
+            if (!repeatTimer.Enabled) hoverNav = -1;
             Invalidate();
         }
 
@@ -333,6 +561,16 @@ namespace QuadPane
             base.OnMouseDown(e);
             if (StripMouseDown != null) StripMouseDown(this, EventArgs.Empty);
             int h = HitTab(e.Location);
+            int hn = HitNav(e.Location);
+            if (e.Button == MouseButtons.Left && hn >= 0)
+            {
+                if (hn == 2) { ShowTabList(); return; }
+                repeatDir = hn == 0 ? -1 : 1;
+                Step(repeatDir);
+                repeatTimer.Interval = 400;
+                repeatTimer.Start();
+                return;
+            }
             if (e.Button == MouseButtons.Left)
             {
                 if (h >= 0 && ShowsClose(TabRect(h)) && CloseRect(TabRect(h)).Contains(e.Location) && (h == Active || h == hover)) { pressClose = true; return; }
@@ -347,7 +585,15 @@ namespace QuadPane
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            repeatTimer.Stop();
             int h = HitTab(e.Location);
+            if (e.Button == MouseButtons.Left && dragging)
+            {
+                if (dragOut) DragTo(e.Location, false);
+                EndDrag(true);
+                pressClose = false;
+                return;
+            }
             if (e.Button == MouseButtons.Left)
             {
                 if (pressClose && h >= 0 && CloseRect(TabRect(h)).Contains(e.Location) && TabClosing != null) TabClosing(h);
@@ -355,13 +601,13 @@ namespace QuadPane
             }
             else if (e.Button == MouseButtons.Middle && h >= 0 && TabClosing != null) TabClosing(h);
             else if (e.Button == MouseButtons.Right && h >= 0 && TabMenu != null) TabMenu(h, PointToScreen(e.Location));
-            pressClose = false; dragIndex = -1; dragging = false;
+            pressClose = false; dragIndex = -1; dragging = false; dragTimer.Stop();
         }
 
         protected override void OnMouseDoubleClick(MouseEventArgs e)
         {
             base.OnMouseDoubleClick(e);
-            if (e.Button == MouseButtons.Left && HitTab(e.Location) < 0 && !PlusRect().Contains(e.Location) && e.X > BadgeW && NewTabClicked != null) NewTabClicked();
+            if (e.Button == MouseButtons.Left && HitTab(e.Location) < 0 && HitNav(e.Location) < 0 && !PlusRect().Contains(e.Location) && e.X > BadgeW && e.X < TabsRight && NewTabClicked != null) NewTabClicked();
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
@@ -388,7 +634,14 @@ namespace QuadPane
         {
             base.OnResize(e);
             layoutDirty = true;
+            // 크기가 바뀌면 지금 탭이 보이는 한도에서 앞쪽 탭부터 최대한 보이게
+            if (Active >= 0 && Active < Tabs.Count && !dragging)
+            {
+                EnsureLayout();
+                scroll = xs[Active] + ws[Active] - Avail;
+            }
             scroll = Math.Max(0, Math.Min(MaxScroll, scroll));
+            Invalidate();
         }
 
         // 파일을 끌고 탭 위에 잠시 머무르면 그 탭으로 바뀜, 탭에 놓으면 그 폴더로 복사·이동
@@ -430,8 +683,62 @@ namespace QuadPane
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { dragHoverTimer.Dispose(); tip.Dispose(); }
+            if (disposing)
+            {
+                dragHoverTimer.Dispose(); tip.Dispose(); repeatTimer.Dispose(); dragTimer.Dispose();
+                if (ghost != null) ghost.Dispose();
+            }
             base.Dispose(disposing);
+        }
+    }
+
+    // 탭을 다른 창으로 끌 때 마우스를 따라다니는 작은 탭 그림
+    class TabGhost : Form
+    {
+        string title = ""; Color color = Color.Empty; bool ok = true;
+
+        public TabGhost()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            TopMost = true;
+            BackColor = Color.White;
+            Opacity = 0.9;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x08000000 | 0x80 | 0x20;   // 활성화 안 함 · 작업 표시줄 없음 · 마우스 통과
+                return cp;
+            }
+        }
+
+        public void SetTab(string t, Color c, bool canDrop)
+        {
+            t = t ?? "";
+            if (t == title && c == color && canDrop == ok && Width > 1) return;
+            title = t; color = c; ok = canDrop;
+            Size sz = TextRenderer.MeasureText(title, Ui.TabBoldFont, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+            Size = new Size(Math.Min(Ui.S(260), sz.Width + Ui.S(24)), Ui.S(28));
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Color back = color.IsEmpty ? Color.White : Ui.Blend(color, Color.White, 0.42);
+            g.Clear(back);
+            using (Pen p = new Pen(ok ? Ui.Accent : Color.FromArgb(170, 174, 182), Math.Max(1f, Ui.Scale * 1.5f)))
+                g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+            TextRenderer.DrawText(g, title, Ui.TabBoldFont, new Rectangle(Ui.S(10), 0, Width - Ui.S(16), Height), ok ? Color.FromArgb(24, 28, 34) : Color.FromArgb(120, 124, 132),
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
         }
     }
 }

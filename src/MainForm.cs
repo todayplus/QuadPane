@@ -613,14 +613,53 @@ namespace QuadPane
             p.Close(p.ActiveIndex);
         }
 
-        public void MoveTabToPane(PaneControl from, int index, int target)
+        // 탭을 다른 창으로 옮김 (at: 들어갈 자리, -1이면 맨 뒤). 창의 마지막 탭이면 그 자리에 '내 PC' 탭을 남김
+        public void MoveTabToPane(PaneControl from, int index, int target, int at)
         {
             if (target < 0 || target > 3 || Panes[target] == from) return;
+            if (index < 0 || index >= from.Views.Count) return;
+            if (from.Views.Count == 1)
+            {
+                TabState st = new TabState();
+                st.ViewMode = AppSettings.DefaultView;
+                st.Path = FolderView.PC;
+                from.AddTab(st, false, 1);
+            }
             FolderView v = from.Detach(index);
             if (v == null) return;
-            Panes[target].Attach(v, true);
+            Panes[target].Attach(v, true, at);
             SetActivePane(Panes[target]);
             v.FocusList();
+        }
+
+        // 탭을 끌어 다른 창 위에 있을 때: mode 0 표시 / 3 표시+가장자리 넘김 / 1 놓기 / 2 표시 지우기
+        public bool TabDragTo(PaneControl from, int index, Point screen, int mode)
+        {
+            PaneControl target = null; int at = -1;
+            if (mode != 2)
+            {
+                for (int i = 0; i < VisiblePaneCount; i++)
+                {
+                    PaneControl p = Panes[i];
+                    if (p == from || !p.Visible) continue;
+                    if (!p.RectangleToScreen(p.ClientRectangle).Contains(screen)) continue;
+                    target = p;
+                    Rectangle sr = p.Strip.RectangleToScreen(p.Strip.ClientRectangle);
+                    sr.Inflate(0, Ui.S(6));
+                    if (sr.Contains(screen))
+                    {
+                        Point c = p.Strip.PointToClient(screen);
+                        if (mode == 3) p.Strip.EdgeScroll(c.X);
+                        at = p.Strip.InsertIndexAt(c.X);
+                    }
+                    else at = p.Views.Count;   // 탭 줄이 아닌 곳(파일 목록 등)에 놓으면 맨 뒤
+                    break;
+                }
+            }
+            foreach (PaneControl p in Panes)
+                p.Strip.DropMarker = p == target && (mode == 0 || mode == 3) ? at : -1;
+            if (mode == 1 && target != null) MoveTabToPane(from, index, target.Index, at);
+            return target != null;
         }
 
         public void OpenInPane(int i, string path)

@@ -34,6 +34,7 @@ namespace QuadPane
             Strip.TabMenu += ShowTabMenu;
             Strip.StripMouseDown += delegate { main.SetActivePane(this); };
             Strip.WidthWheel += delegate (int d) { main.NudgeTabWidth(d); };
+            Strip.TabDragOut += delegate (int i, Point screen, int mode) { return main.TabDragTo(this, i, screen, mode); };
             Strip.TabDragOver += delegate (object s, DragEventArgs e)
             {
                 int t = Strip.DragTargetTab;
@@ -78,8 +79,9 @@ namespace QuadPane
             v.Pane = this;
             v.Dock = DockStyle.Fill;
             v.Visible = false;
-            v.PathChanged += delegate { RefreshTitles(); main.UpdateTitle(); };
-            v.Enter += delegate { main.SetActivePane(this); };
+            // 탭을 다른 창으로 옮길 수 있으므로 늘 '지금 속한 창'(v.Pane) 기준으로
+            v.PathChanged += delegate { if (v.Pane != null) v.Pane.RefreshTitles(); main.UpdateTitle(); };
+            v.Enter += delegate { if (v.Pane != null) main.SetActivePane(v.Pane); };
             if (at < 0 || at > Views.Count) at = Views.Count;
             Views.Insert(at, v);
             content.Controls.Add(v);
@@ -170,13 +172,15 @@ namespace QuadPane
             return v;
         }
 
-        public void Attach(FolderView v, bool activate)
+        public void Attach(FolderView v, bool activate, int at)
         {
             v.Pane = this;
             v.Visible = false;
-            Views.Add(v);
+            if (at < 0 || at > Views.Count) at = Views.Count;
+            Views.Insert(at, v);
             content.Controls.Add(v);
-            if (activate || active < 0) Select(Views.Count - 1);
+            if (active >= at && Views.Count > 1) active++;
+            if (activate || active < 0) Select(at);
             RefreshTitles();
         }
 
@@ -218,9 +222,7 @@ namespace QuadPane
             {
                 if (p == Index) continue;
                 int target = p;
-                ToolStripMenuItem it = new ToolStripMenuItem("창 " + (p + 1), null, delegate { main.MoveTabToPane(this, i, target); });
-                it.Enabled = Views.Count > 1;
-                move.DropDownItems.Add(it);
+                move.DropDownItems.Add(new ToolStripMenuItem("창 " + (p + 1), null, delegate { main.MoveTabToPane(this, i, target, -1); }));
             }
             if (move.DropDownItems.Count > 0) m.Items.Add(move);
             ToolStripMenuItem open = new ToolStripMenuItem("이 폴더를 다른 창에서 열기");
