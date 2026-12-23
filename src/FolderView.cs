@@ -31,11 +31,27 @@ namespace QuadPane
             }
         }
 
+        // 이름이 잘린 항목에 마우스를 올리면 전체 이름을 그 자리에 펼쳐 보여 줌 (윈도우 탐색기와 같은 label tip)
+        const int LVM_SETEXTENDEDLISTVIEWSTYLE = 0x1036, LVS_EX_LABELTIP = 0x4000;
+
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
             ApplyImageLists();
             Native.ExplorerTheme(Handle);
+            if (Native.IsWindows)
+                try { Native.SendMessage(Handle, LVM_SETEXTENDEDLISTVIEWSTYLE, (IntPtr)LVS_EX_LABELTIP, (IntPtr)LVS_EX_LABELTIP); } catch { }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            // WinForms는 보기 방식·전체 행 선택 등을 바꿀 때 확장 설정을 통째로 다시 보내므로, 그때마다 label tip을 같이 켜 둠
+            if (m.Msg == LVM_SETEXTENDEDLISTVIEWSTYLE)
+            {
+                long mask = (long)m.WParam;
+                if (mask == 0 || (mask & LVS_EX_LABELTIP) != 0) m.LParam = (IntPtr)((long)m.LParam | LVS_EX_LABELTIP);
+            }
+            base.WndProc(ref m);
         }
 
         protected virtual IntPtr SmallList { get { return Shell.SmallImageList; } }
