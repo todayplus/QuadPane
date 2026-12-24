@@ -395,10 +395,11 @@ namespace QuadPane
         }
 
         // PDF를 QuadPane이 직접 그릴지 (설정·윈도우 PDF 엔진·등록된 처리기에 따라)
+        // (윈도우 PDF 엔진을 쓸 수 있는지는 ShowPdf가 화면 스레드 밖에서 확인하고, 안 되면 처리기로 돌아감)
         bool OwnPdf(Guid? h)
         {
             if (AppSettings.PdfPreview == 2 && h != null) return false;
-            if (!WinPdf.Available) return false;
+            if (WinPdf.Checked && !WinPdf.Available) return false;
             if (AppSettings.PdfPreview == 1) return true;
             return h == null || PreviewHandlerHost.IsPageLimited(h.Value);
         }
@@ -420,7 +421,12 @@ namespace QuadPane
             string path = it.Path;
             string info = lblInfo.Text;
             ShowMessage("불러오는 중...");
-            Bg(r, delegate () { return DocText.ReadAll(path, 300L * 1024 * 1024); }, delegate (object o)
+            UiWatch.Doing("PDF 미리보기(직접): " + path);
+            Bg(r, delegate ()
+            {
+                if (!WinPdf.Available) throw new InvalidOperationException("윈도우 PDF 엔진을 쓸 수 없습니다 — " + WinPdf.Error);
+                return DocText.ReadAll(path, 300L * 1024 * 1024);
+            }, delegate (object o)
             {
                 byte[] data = (byte[])o;
                 mode = "QuadPane PDF 보기 (윈도우 PDF 엔진, 쪽수 제한 없음)";
@@ -451,6 +457,7 @@ namespace QuadPane
         void ShowHandler(FileItem it, int r, Guid clsid, bool own)
         {
             string path = it.Path;
+            UiWatch.Doing("미리보기(윈도우 처리기 " + clsid.ToString("B") + "): " + path);
             {
                 ShowMessage("불러오는 중...");
                 message.Refresh();

@@ -9,15 +9,15 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("4분할 탐색기 (QuadPane)")]
 [assembly: AssemblyCompany("jkwoo")]
 [assembly: AssemblyCopyright("© 2026 jkwoo")]
-[assembly: AssemblyVersion("1.5.1.0")]
-[assembly: AssemblyFileVersion("1.5.1.0")]
+[assembly: AssemblyVersion("1.5.2.0")]
+[assembly: AssemblyFileVersion("1.5.2.0")]
 
 namespace QuadPane
 {
     static class Program
     {
         public const string AppName = "4분할 탐색기";
-        public const string Version = "1.5.1";
+        public const string Version = "1.5.2";
         public static SynchronizationContext UiContext;
         public static string RestartExe;   // 업데이트 뒤 '지금 다시 시작'을 고르면 끝난 뒤 이 파일을 실행
 
@@ -40,7 +40,9 @@ namespace QuadPane
             FileOps.BeforeChange += PreviewRegistry.ReleaseAll;
             System.Threading.ThreadPool.QueueUserWorkItem(delegate { PreviewTemp.CleanOld(); });
             System.Threading.ThreadPool.QueueUserWorkItem(delegate { Thread.Sleep(5000); Updater.CleanOld(); });
-            Application.Run(new MainForm(args));
+            MainForm main = new MainForm(args);
+            UiWatch.Start();
+            Application.Run(main);
             PreviewTemp.CleanMine();
             if (RestartExe != null)
                 try { System.Diagnostics.Process.Start(RestartExe); } catch (Exception ex) { Log(ex); }
@@ -86,6 +88,16 @@ namespace QuadPane
             catch { }
         }
 
+        // 멈춤 기록·오류 기록 중 있는 것 (도움말 메뉴에서 엶)
+        public static string ProblemLog()
+        {
+            string dir = AppSettings.DataDir ?? "";
+            string h = Path.Combine(dir, "hang.log"), e = Path.Combine(dir, "error.log");
+            if (File.Exists(h)) return h;
+            if (File.Exists(e)) return e;
+            return null;
+        }
+
         public static System.Drawing.Icon AppIcon()
         {
             try
@@ -95,6 +107,75 @@ namespace QuadPane
             }
             catch { }
             return null;
+        }
+    }
+
+    // 화면이 멈추면(제목 표시줄의 '응답 없음') 마지막으로 하던 일을 설정 폴더의 hang.log에 남김.
+    // 화면 스레드가 0.5초마다 신호를 남기고, 따로 도는 스레드가 6초 넘게 신호가 없으면 기록함.
+    static class UiWatch
+    {
+        static int beat;
+        static volatile string doing = "";
+        static int doingAt;
+        static System.Windows.Forms.Timer timer;
+
+        public static void Doing(string what)
+        {
+            doing = what ?? "";
+            Thread.VolatileWrite(ref doingAt, Environment.TickCount);
+        }
+
+        public static void Start()
+        {
+            Thread.VolatileWrite(ref beat, Environment.TickCount);
+            timer = new System.Windows.Forms.Timer();
+            timer.Interval = 500;
+            timer.Tick += delegate { Thread.VolatileWrite(ref beat, Environment.TickCount); };
+            timer.Start();
+            Thread w = new Thread(Watch);
+            w.IsBackground = true;
+            w.Name = "QuadPane 멈춤 감시";
+            w.Start();
+        }
+
+        static void Watch()
+        {
+            bool hung = false;
+            int hungFrom = 0;
+            string what = "";
+            while (true)
+            {
+                Thread.Sleep(1000);
+                int now = Environment.TickCount;
+                int last = Thread.VolatileRead(ref beat);
+                int gap = unchecked(now - last);
+                if (!hung && gap > 6000)
+                {
+                    hung = true;
+                    hungFrom = last;
+                    int ago = unchecked(now - Thread.VolatileRead(ref doingAt)) / 1000;
+                    what = doing;
+                    Write("화면 멈춤 (" + gap / 1000 + "초째) — 마지막으로 하던 일(" + ago + "초 전 시작): " + (what.Length > 0 ? what : "알 수 없음"));
+                }
+                else if (hung && gap < 2000)
+                {
+                    hung = false;
+                    Write("다시 움직임 — 약 " + unchecked(last - hungFrom) / 1000 + "초 멈춰 있었음 (" + (what.Length > 0 ? what : "알 수 없음") + ")");
+                }
+            }
+        }
+
+        static void Write(string line)
+        {
+            try
+            {
+                string dir = AppSettings.DataDir;
+                if (string.IsNullOrEmpty(dir)) return;
+                string f = Path.Combine(dir, "hang.log");
+                if (File.Exists(f) && new FileInfo(f).Length > 512 * 1024) File.Delete(f);
+                File.AppendAllText(f, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " v" + Program.Version + "  " + line + "\r\n");
+            }
+            catch { }
         }
     }
 }

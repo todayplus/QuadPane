@@ -314,6 +314,12 @@ namespace QuadPane
                 Item("단축키", null, delegate { Ui.Info(this, Shortcuts); }),
                 new ToolStripSeparator(),
                 Item("업데이트 확인", null, delegate { CheckUpdate(true); }),
+                Item("멈춤·오류 기록 보기", null, delegate
+                {
+                    string f = Program.ProblemLog();
+                    if (f == null) Ui.Info(this, "남은 멈춤·오류 기록이 없습니다.\n\n화면이 6초 넘게 멈추면(응답 없음) 그때 하던 일이 설정 폴더의 hang.log에 남습니다.");
+                    else Shell.ShowInExplorer(f, true);
+                }),
                 Item(Program.AppName + " 정보", null, delegate { ShowAbout(); })
             });
 

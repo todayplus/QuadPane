@@ -588,6 +588,7 @@ namespace QuadPane
 
         public void Navigate(string target, bool addHistory, string select)
         {
+            UiWatch.Doing("폴더 열기: " + target);
             target = Net.FixSlashes(target);
             string raw = (target ?? "").Trim().Trim('"').Trim();
             if (Normalize(raw) != PC && CaseFinder.LooksLikeQuery(raw))

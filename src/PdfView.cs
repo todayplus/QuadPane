@@ -31,6 +31,8 @@ namespace QuadPane
         public static string Error;
 
         public static bool Available { get { if (TestOverride != null) return true; Init(); return ok; } }
+        // 이미 확인했는지 (화면 스레드에서는 확인을 미리 하지 않으려고)
+        public static bool Checked { get { return TestOverride != null || tried; } }
 
         // 시험용: 윈도우 PDF 엔진 대신 쓸 것 (평소에는 null)
         internal static Func<byte[], IPdfRenderer> TestOverride;

@@ -124,6 +124,7 @@ namespace QuadPane
         public const uint TPM_RETURNCMD = 0x100, TPM_RIGHTBUTTON = 0x2;
         public const uint CMF_NORMAL = 0x0, CMF_EXPLORE = 0x4, CMF_CANRENAME = 0x10, CMF_EXTENDEDVERBS = 0x100;
         public const uint GCS_VERBW = 0x4;
+        public const uint CMIC_MASK_ASYNCOK = 0x00100000;
         public const uint CMIC_MASK_UNICODE = 0x4000, CMIC_MASK_PTINVOKE = 0x20000000, CMIC_MASK_SHIFT_DOWN = 0x10000000, CMIC_MASK_CONTROL_DOWN = 0x40000000;
         public const int WM_INITMENUPOPUP = 0x117, WM_DRAWITEM = 0x2B, WM_MEASUREITEM = 0x2C, WM_MENUCHAR = 0x120;
 

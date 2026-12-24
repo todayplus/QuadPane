@@ -237,22 +237,39 @@ namespace QuadPane
             catch { return null; }
         }
 
+        // 기본 앱으로 열기. 연결된 앱이 늦게 응답해도(DDE로 여는 PDF 앱, 인터넷에서 받은 파일 검사 등)
+        // 화면이 멈추지 않도록 따로 스레드에서 엶 (윈도우 탐색기도 이렇게 함)
         public static void Open(IWin32Window owner, string path)
         {
-            try
+            UiWatch.Doing("파일 열기: " + path);
+            Thread t = new Thread(delegate ()
             {
-                ProcessStartInfo psi = new ProcessStartInfo(path);
-                psi.UseShellExecute = true;
-                string dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir)) psi.WorkingDirectory = dir;
-                Process.Start(psi);
-            }
-            catch (System.ComponentModel.Win32Exception ex)
-            {
-                if (ex.NativeErrorCode == 1155) OpenWith(path);   // 연결된 프로그램 없음
-                else if (ex.NativeErrorCode != 1223) Ui.Error(owner, "열 수 없습니다.\n" + ex.Message);  // 1223 = 사용자가 취소
-            }
-            catch (Exception ex) { Ui.Error(owner, "열 수 없습니다.\n" + ex.Message); }
+                try
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo(path);
+                    psi.UseShellExecute = true;
+                    string dir = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir)) psi.WorkingDirectory = dir;
+                    Process p = Process.Start(psi);
+                    if (p != null) p.Dispose();
+                }
+                catch (System.ComponentModel.Win32Exception ex)
+                {
+                    int code = ex.NativeErrorCode;
+                    string msg = ex.Message;
+                    if (code == 1155) OpenWith(path);   // 연결된 프로그램 없음
+                    else if (code != 1223) Program.Post(delegate { Ui.Error(owner, "열 수 없습니다.\n" + msg); });  // 1223 = 사용자가 취소
+                }
+                catch (Exception ex)
+                {
+                    string msg = ex.Message;
+                    Program.Post(delegate { Ui.Error(owner, "열 수 없습니다.\n" + msg); });
+                }
+            });
+            t.SetApartmentState(ApartmentState.STA);
+            t.IsBackground = true;
+            t.Name = "QuadPane 열기";
+            t.Start();
         }
 
         public static void OpenWith(string path)

@@ -107,6 +107,7 @@ namespace QuadPane
         // 반환값: 고른 추가 메뉴 번호, 셸 메뉴를 실행했거나 취소하면 0
         public static int Show(Control owner, string[] paths, Point screen, List<Extra> extras, bool extended, Action rename)
         {
+            UiWatch.Doing("오른쪽 메뉴: " + (paths != null && paths.Length > 0 ? paths[0] + (paths.Length > 1 ? " 외 " + (paths.Length - 1) + "개" : "") : ""));
             if (!Native.IsWindows || paths == null || paths.Length == 0) return 0;
             Form form = owner.FindForm();
             IntPtr hwnd = form != null ? form.Handle : owner.Handle;
@@ -201,7 +202,7 @@ namespace QuadPane
         {
             Native.CMINVOKECOMMANDINFOEX ci = new Native.CMINVOKECOMMANDINFOEX();
             ci.cbSize = Marshal.SizeOf(typeof(Native.CMINVOKECOMMANDINFOEX));
-            ci.fMask = Native.CMIC_MASK_UNICODE | Native.CMIC_MASK_PTINVOKE;
+            ci.fMask = Native.CMIC_MASK_UNICODE | Native.CMIC_MASK_PTINVOKE | Native.CMIC_MASK_ASYNCOK;
             if ((Control.ModifierKeys & Keys.Control) != 0) ci.fMask |= Native.CMIC_MASK_CONTROL_DOWN;
             if ((Control.ModifierKeys & Keys.Shift) != 0) ci.fMask |= Native.CMIC_MASK_SHIFT_DOWN;
             ci.hwnd = hwnd;
