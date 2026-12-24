@@ -54,6 +54,8 @@ namespace QuadPane
         static bool htmlBroken;
         string mode = "", lastError;
         readonly ImageView image;
+        readonly PdfView pdf;
+        string handlerOnce;   // 이 파일만 윈도우 처리기로 (PDF 오른쪽 메뉴)
         readonly RichTextBox text;
         readonly PreviewHandlerHost host;
         readonly Panel fallback;
@@ -98,9 +100,9 @@ namespace QuadPane
             btnOpen = new IconButton(Ui.G("", "열기"), "기본 프로그램으로 열기");
             btnMore = new IconButton(Ui.G("", "…"), "미리보기 방식 · 정보");
             btnMore.Click += delegate { ShowMoreMenu(); };
-            btnPrev.Click += delegate { image.SetPage(image.Page - 1); };
-            btnNext.Click += delegate { image.SetPage(image.Page + 1); };
-            btnFit.Click += delegate { image.ToggleFit(); };
+            btnPrev.Click += delegate { if (PdfShown) pdf.GoPage(pdf.CurrentPage - 1); else image.SetPage(image.Page - 1); };
+            btnNext.Click += delegate { if (PdfShown) pdf.GoPage(pdf.CurrentPage + 1); else image.SetPage(image.Page + 1); };
+            btnFit.Click += delegate { if (PdfShown) pdf.SetZoom(100); else image.ToggleFit(); };
             btnOpen.Click += delegate { if (item != null) Shell.Open(this, item.Path); };
             btns.Controls.AddRange(new Control[] { btnPrev, btnNext, btnFit, btnMore, btnOpen });
 
@@ -131,6 +133,16 @@ namespace QuadPane
             image = new ImageView();
             image.Dock = DockStyle.Fill;
             image.InfoChanged += delegate { UpdateImageInfo(); };
+
+            pdf = new PdfView();
+            pdf.Dock = DockStyle.Fill;
+            pdf.PageChanged += delegate { UpdatePdfButtons(); };
+            pdf.UseHandlerRequested += delegate
+            {
+                if (item == null) return;
+                handlerOnce = item.Path;
+                ShowItem(item, true);
+            };
 
             text = MakeText(Ui.MonoFont);
             host = new PreviewHandlerHost();
@@ -175,7 +187,7 @@ namespace QuadPane
             htmlPanel.Controls.Add(htmlNote);
             htmlPanel.Resize += delegate { LayoutNote(); };
 
-            body.Controls.AddRange(new Control[] { image, text, host, fallback, htmlPanel, message });
+            body.Controls.AddRange(new Control[] { image, pdf, text, host, fallback, htmlPanel, message });
             Controls.Add(body);
             Controls.Add(header);
             PreviewRegistry.Add(this);
@@ -219,6 +231,7 @@ namespace QuadPane
         {
             host.Unload();
             image.Clear();
+            pdf.Clear();
             text.Clear();
             fbText.Clear();
             if (fbPic.Image != null) { fbPic.Image.Dispose(); fbPic.Image = null; }
@@ -370,10 +383,75 @@ namespace QuadPane
 
             bool own = DocRender.Can(ext) && !htmlBroken;
             Guid? h = AppSettings.UseHandlers ? PreviewHandlerHost.FindHandler(ext) : null;
-            if (own && (h == null || AppSettings.OwnPreview.Contains(ext))) { ShowOwn(it, r, null); return; }
-            if (h != null)
+            if (ext == ".pdf")
             {
-                Guid clsid = h.Value;
+                bool once = handlerOnce != null && string.Equals(handlerOnce, path, StringComparison.OrdinalIgnoreCase);
+                if (!once) handlerOnce = null;
+                if (!once && OwnPdf(h) && it.Size < 300L * 1024 * 1024) { ShowPdf(it, r, h); return; }
+            }
+            if (own && (h == null || AppSettings.OwnPreview.Contains(ext))) { ShowOwn(it, r, null); return; }
+            if (h != null) { ShowHandler(it, r, h.Value, own); return; }
+            Fallback(it, r, null, false);
+        }
+
+        // PDF를 QuadPane이 직접 그릴지 (설정·윈도우 PDF 엔진·등록된 처리기에 따라)
+        bool OwnPdf(Guid? h)
+        {
+            if (AppSettings.PdfPreview == 2 && h != null) return false;
+            if (!WinPdf.Available) return false;
+            if (AppSettings.PdfPreview == 1) return true;
+            return h == null || PreviewHandlerHost.IsPageLimited(h.Value);
+        }
+
+        bool PdfShown { get { return pdf.Visible && pdf.PageCount > 0; } }
+
+        void UpdatePdfButtons()
+        {
+            if (!PdfShown) return;
+            btnPrev.Visible = btnNext.Visible = pdf.PageCount > 1;
+            btnPrev.Enabled = pdf.CurrentPage > 0;
+            btnNext.Enabled = pdf.CurrentPage < pdf.PageCount - 1;
+            btnFit.Visible = true;
+        }
+
+        // 윈도우 PDF 엔진으로 모든 쪽을 직접 그림 (PowerToys 처리기의 10쪽 제한 없음)
+        void ShowPdf(FileItem it, int r, Guid? h)
+        {
+            string path = it.Path;
+            string info = lblInfo.Text;
+            ShowMessage("불러오는 중...");
+            Bg(r, delegate () { return DocText.ReadAll(path, 300L * 1024 * 1024); }, delegate (object o)
+            {
+                byte[] data = (byte[])o;
+                mode = "QuadPane PDF 보기 (윈도우 PDF 엔진, 쪽수 제한 없음)";
+                Only(pdf);
+                pdf.Open(delegate () { return WinPdf.Load(data); }, delegate (int n)
+                {
+                    if (r != req) return;
+                    lblInfo.Text = info + " · " + n + "쪽";
+                    UpdatePdfButtons();
+                    if (HandlerLoaded != null) HandlerLoaded(this, EventArgs.Empty);
+                }, delegate (string err)
+                {
+                    if (r != req) return;
+                    PdfFailed(it, r, h, err);
+                });
+            }, delegate (Exception ex) { PdfFailed(it, r, h, ex.Message); });
+        }
+
+        // 직접 못 그리면 윈도우 처리기로, 그것도 없으면 글자만
+        void PdfFailed(FileItem it, int r, Guid? h, string err)
+        {
+            lastError = "QuadPane PDF 보기: " + err;
+            pdf.Clear();
+            if (h != null) ShowHandler(it, r, h.Value, false);
+            else Fallback(it, r, err, false);
+        }
+
+        void ShowHandler(FileItem it, int r, Guid clsid, bool own)
+        {
+            string path = it.Path;
+            {
                 ShowMessage("불러오는 중...");
                 message.Refresh();
                 BeginInvoke((MethodInvoker)delegate ()
@@ -393,9 +471,7 @@ namespace QuadPane
                         if (HandlerLoaded != null) HandlerLoaded(this, EventArgs.Empty);
                     }
                 });
-                return;
             }
-            Fallback(it, r, null, false);
         }
 
         // 한글·파워포인트·메일을 직접 HTML로 그려서 보여줌
@@ -480,6 +556,35 @@ namespace QuadPane
                 if (item != null) ShowItem(item, true);
             };
             m.Items.Add(own);
+            if (ext == ".pdf")
+            {
+                ToolStripMenuItem pm = new ToolStripMenuItem("PDF 미리보기 방식");
+                string[] names = {
+                    "자동 — 10쪽 제한 처리기(PowerToys)거나 처리기가 없으면 QuadPane이 직접",
+                    "항상 QuadPane이 직접 그리기 (쪽수 제한 없음)",
+                    "항상 윈도우 미리보기 처리기" };
+                for (int i = 0; i < names.Length; i++)
+                {
+                    int k = i;
+                    ToolStripMenuItem it = new ToolStripMenuItem(names[i], null, delegate
+                    {
+                        AppSettings.PdfPreview = k;
+                        AppSettings.Save();
+                        handlerOnce = null;
+                        if (item != null) ShowItem(item, true);
+                    });
+                    it.Checked = AppSettings.PdfPreview == i;
+                    pm.DropDownItems.Add(it);
+                }
+                if (!WinPdf.Available)
+                {
+                    pm.DropDownItems.Add(new ToolStripSeparator());
+                    ToolStripMenuItem na = new ToolStripMenuItem("(이 PC에서는 윈도우 PDF 엔진을 쓸 수 없어 직접 그리기 불가)");
+                    na.Enabled = false;
+                    pm.DropDownItems.Add(na);
+                }
+                m.Items.Add(pm);
+            }
             m.Items.Add("다시 불러오기", null, delegate { if (item != null) ShowItem(item, true); });
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add("미리보기 정보...", null, delegate { ShowInfo(); });
@@ -498,6 +603,14 @@ namespace QuadPane
             if (h == null) sb.Append("윈도우 미리보기 처리기: 없음 (이 PC에 '").Append(ext).Append("'용 처리기가 등록되어 있지 않음)\n");
             else sb.Append("윈도우 미리보기 처리기:\n").Append(PreviewHandlerHost.Describe(h.Value)).Append("\n");
             if (!AppSettings.UseHandlers) sb.Append("(설정에서 윈도우 미리보기 처리기 사용이 꺼져 있음)\n");
+            if (ext == ".pdf")
+            {
+                string[] pm = { "자동", "항상 QuadPane이 직접", "항상 윈도우 처리기" };
+                sb.Append("\nPDF 미리보기 방식: ").Append(pm[AppSettings.PdfPreview]).Append("\n");
+                sb.Append("윈도우 PDF 엔진(쪽수 제한 없음): ").Append(WinPdf.Available ? "쓸 수 있음" : "쓸 수 없음 — " + WinPdf.Error).Append("\n");
+                if (h != null && PreviewHandlerHost.IsPageLimited(h.Value)) sb.Append("등록된 처리기는 PowerToys PDF 처리기로, 앞 10쪽만 보여줍니다.\n");
+                if (PdfShown) sb.Append("지금 문서: ").Append(pdf.PageCount).Append("쪽, ").Append(pdf.CurrentPage + 1).Append("쪽 보는 중, 배율 ").Append(pdf.Zoom).Append("%\n");
+            }
             if (DocRender.Can(ext)) sb.Append("\nQuadPane 직접 그리기: 지원").Append(AppSettings.OwnPreview.Contains(ext) ? " (이 형식은 항상 직접 그림)" : " (처리기가 없거나 실패하면 직접 그림)").Append("\n");
             if (!string.IsNullOrEmpty(lastError)) sb.Append("\n마지막 오류: ").Append(lastError).Append("\n");
             if (htmlBroken) sb.Append("\n문서 보기 창(IE 엔진)을 만들 수 없어 글자만 보여줍니다.\n");

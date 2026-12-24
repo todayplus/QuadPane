@@ -53,6 +53,30 @@ namespace QuadPane
 
         public static void ClearCache() { cache.Clear(); }
 
+        // 앞 몇 쪽만 보여주는 처리기인가 (PowerToys PDF 처리기는 앞 10쪽만 그림)
+        public static bool IsPageLimited(Guid g)
+        {
+            if (!Native.IsWindows) return false;
+            string id = g.ToString("B").ToUpperInvariant();
+            foreach (string root in new string[] { @"CLSID\", @"WOW6432Node\CLSID\" })
+            {
+                try
+                {
+                    using (RegistryKey k = Registry.ClassesRoot.OpenSubKey(root + id))
+                    {
+                        if (k == null) continue;
+                        string name = k.GetValue("") as string ?? "";
+                        string dll = "";
+                        using (RegistryKey s = k.OpenSubKey("InprocServer32"))
+                            if (s != null) dll = (s.GetValue("") as string ?? "") + " " + (s.GetValue("CodeBase") as string ?? "") + " " + (s.GetValue("Assembly") as string ?? "");
+                        if ((name + " " + dll).IndexOf("PowerToys", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                    }
+                }
+                catch { }
+            }
+            return false;
+        }
+
         // 미리보기 정보 창용: 처리기 이름·파일·실행 방식
         public static string Describe(Guid g)
         {

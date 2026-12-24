@@ -68,6 +68,8 @@ namespace QuadPane
         public static bool ShowHidden, ShowSystem;
         public static bool UseHandlers = true, RestoreTabs = true, NewTabSame = true, LinkSplitters = true;
         public static int PreviewDelay = 250;
+        // PDF 미리보기: 0 자동(PowerToys처럼 쪽수 제한 있는 처리기거나 처리기가 없으면 QuadPane이 직접), 1 항상 직접, 2 항상 윈도우 처리기
+        public static int PdfPreview = 0;
         public static int DefaultView = 2;   // 새 탭 보기 방식 (기본: 목록)
         public static HashSet<string> OwnPreview = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // 윈도우 처리기 대신 직접 그릴 확장자
         // 새 버전이 나오면 자동으로 받아 바꾸기 (1.4)
@@ -148,6 +150,7 @@ namespace QuadPane
                 NewTabSame = Bool(r, "newTabSame", true);
                 LinkSplitters = Bool(r, "linkSplitters", true);
                 PreviewDelay = Math.Max(50, Math.Min(3000, Int(r, "previewDelay", 250)));
+                PdfPreview = Math.Max(0, Math.Min(2, Int(r, "pdfPreview", 0)));
                 DefaultView = Math.Max(0, Math.Min(3, Int(r, "defaultView", 2)));
                 // 1.2.0 전에 저장된 탭은 '자세히'가 기본이었으므로 한 번만 새 기본(목록)으로 바꿈
                 migrateView = OlderThan(r.GetAttribute("version"), 1, 2);
@@ -271,6 +274,7 @@ namespace QuadPane
                     w.WriteAttributeString("newTabSame", NewTabSame ? "1" : "0");
                     w.WriteAttributeString("linkSplitters", LinkSplitters ? "1" : "0");
                     w.WriteAttributeString("previewDelay", PreviewDelay.ToString(Inv));
+                    w.WriteAttributeString("pdfPreview", PdfPreview.ToString(Inv));
                     w.WriteAttributeString("defaultView", DefaultView.ToString(Inv));
                     List<string> own = new List<string>(OwnPreview);
                     own.Sort(StringComparer.OrdinalIgnoreCase);
