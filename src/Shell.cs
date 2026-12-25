@@ -639,6 +639,8 @@ namespace QuadPane
         static readonly AutoResetEvent ev = new AutoResetEvent(false);
         static Thread worker;
         public static Func<string, int> TestOverride;   // 시험용 (평소 null)
+        public static volatile string Current;          // 지금 읽는 파일 (멈춤 기록용)
+        public static int CurrentSince;
 
         public static void Request(string path, bool isDir, bool isDrive, Action<int> done)
         {
@@ -670,8 +672,11 @@ namespace QuadPane
                 }
                 if (j == null) { ev.WaitOne(); continue; }
                 int idx = -1;
+                Thread.VolatileWrite(ref CurrentSince, Environment.TickCount);
+                Current = j.Path;
                 try { idx = TestOverride != null ? TestOverride(j.Path) : Shell.IconIndex(j.Path, j.IsDir, j.IsDrive); }
                 catch { }
+                Current = null;
                 Action<int> d = j.Done;
                 int r = idx;
                 Program.Post(delegate { d(r); });

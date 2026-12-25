@@ -31,27 +31,14 @@ namespace QuadPane
             }
         }
 
-        // 이름이 잘린 항목에 마우스를 올리면 전체 이름을 그 자리에 펼쳐 보여 줌 (윈도우 탐색기와 같은 label tip)
-        const int LVM_SETEXTENDEDLISTVIEWSTYLE = 0x1036, LVS_EX_LABELTIP = 0x4000;
-
+        // v1.4.1~v1.5.3은 윈도우 목록의 label tip(LVS_EX_LABELTIP)으로 긴 이름을 펼쳤으나,
+        // 목록 내용이 바뀌는 순간(정렬·다시 읽기) 그 윈도우 툴팁 창 안에서 앱이 멈추는 일이 있어
+        // v1.5.4부터는 QuadPane이 직접 그림 (LabelTip)
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
             ApplyImageLists();
             Native.ExplorerTheme(Handle);
-            if (Native.IsWindows)
-                try { Native.SendMessage(Handle, LVM_SETEXTENDEDLISTVIEWSTYLE, (IntPtr)LVS_EX_LABELTIP, (IntPtr)LVS_EX_LABELTIP); } catch { }
-        }
-
-        protected override void WndProc(ref Message m)
-        {
-            // WinForms는 보기 방식·전체 행 선택 등을 바꿀 때 확장 설정을 통째로 다시 보내므로, 그때마다 label tip을 같이 켜 둠
-            if (m.Msg == LVM_SETEXTENDEDLISTVIEWSTYLE)
-            {
-                long mask = (long)m.WParam;
-                if (mask == 0 || (mask & LVS_EX_LABELTIP) != 0) m.LParam = (IntPtr)((long)m.LParam | LVS_EX_LABELTIP);
-            }
-            base.WndProc(ref m);
         }
 
         protected virtual IntPtr SmallList { get { return Shell.SmallImageList; } }
@@ -183,6 +170,7 @@ namespace QuadPane
 
         // 휠(가운데 버튼) 클릭: 목록 컨트롤에 넘기지 않고 뗄 때 한 번 알림 (빨리 두 번 눌러 생기는 두 번 클릭 메시지도 한 번 누름으로)
         public event Action<Point, bool> MiddleClicked;
+        public event Action Scrolled;
         const int WM_MBUTTONDOWN = 0x0207, WM_MBUTTONUP = 0x0208, WM_MBUTTONDBLCLK = 0x0209;
         bool midDown;
 
@@ -198,6 +186,7 @@ namespace QuadPane
                 if (ClientRectangle.Contains(pt) && MiddleClicked != null) MiddleClicked(pt, (Control.ModifierKeys & Keys.Control) != 0);
                 return;
             }
+            if ((m.Msg == 0x114 || m.Msg == 0x115) && Scrolled != null) Scrolled();   // WM_HSCROLL·WM_VSCROLL
             base.WndProc(ref m);
             // 가로 스크롤을 끝낸 뒤 첫 칸이 잘려 있으면 바로잡음 (스크롤바를 맨 왼쪽으로 끌었을 때 등)
             if (m.Msg == Native.WM_HSCROLL && ((int)(long)m.WParam & 0xFFFF) == Native.SB_ENDSCROLL && View == View.List && IsHandleCreated)
@@ -476,9 +465,20 @@ namespace QuadPane
             List.MouseDoubleClick += OnListDoubleClick;
             List.MouseUp += OnListMouseUp;
             List.MiddleClicked += delegate (Point pt, bool ctrl) { lastListUse = DateTime.Now; ListMiddleClick(pt, ctrl); };
-            List.MouseDown += delegate { lastListUse = DateTime.Now; CommitRename(true); };
-            List.KeyDown += delegate { lastListUse = DateTime.Now; };
-            List.MouseWheel += delegate { CommitRename(true); };
+            List.MouseDown += delegate { lastListUse = DateTime.Now; CommitRename(true); HideLabelTip(); };
+            List.KeyDown += delegate { lastListUse = DateTime.Now; HideLabelTip(); };
+            List.MouseWheel += delegate { CommitRename(true); HideLabelTip(); };
+            List.MouseMove += delegate (object s, MouseEventArgs e) { TrackLabelTip(e.Location); };
+            // 팝업이 목록 위에 뜨면서 생기는 '나감'은 무시 (마우스가 정말 목록 밖으로 나갔을 때만 숨김)
+            List.MouseLeave += delegate
+            {
+                if (LabelTipTest) return;
+                try { if (List.ClientRectangle.Contains(List.PointToClient(Cursor.Position))) return; } catch { }
+                HideLabelTip();
+            };
+            List.Scrolled += HideLabelTip;
+            labelTimer.Interval = 450;
+            labelTimer.Tick += delegate { labelTimer.Stop(); ShowLabelTip(); };
             List.ItemDrag += OnItemDrag;
             List.DragEnter += OnListDragOver;
             List.DragOver += OnListDragOver;
@@ -983,8 +983,70 @@ namespace QuadPane
             UpdatePreview(false);
         }
 
+        // ---------- 긴 이름 팝업 (이름이 잘린 항목 위에 마우스를 올리면 전체 이름을 그 자리에) ----------
+        readonly System.Windows.Forms.Timer labelTimer = new System.Windows.Forms.Timer();
+        LabelTip labelTip;
+        internal static bool LabelTipTest;   // 시험용: 창 활성·마우스 위치 검사를 건너뜀 (평소 false)
+        int labelIndex = -1;
+
+        void TrackLabelTip(Point p)
+        {
+            if (viewMode != 0 && viewMode != 2) return;
+            int i = -1;
+            try
+            {
+                ListViewHitTestInfo h = List.HitTest(p);
+                if (h != null && h.Item != null && (h.Location & ListViewHitTestLocations.Label) != 0) i = h.Item.Index;
+            }
+            catch { }
+            if (i == labelIndex) return;
+            HideLabelTip();
+            labelIndex = i;
+            if (i >= 0 && (MouseButtons & MouseButtons.Left) == 0) labelTimer.Start();
+        }
+
+        void ShowLabelTip()
+        {
+            int i = labelIndex;
+            if (i < 0 || i >= view.Count || IsDisposed || !List.IsHandleCreated || !List.Visible) return;
+            if ((Form.ActiveForm == null && !LabelTipTest) || renameItem != null) return;
+            try
+            {
+                Rectangle r = List.GetItemRect(i, ItemBoundsPortion.Label);
+                if (r.Width <= 0) return;
+                Rectangle client = List.ClientRectangle;
+                if (!LabelTipTest && !client.Contains(List.PointToClient(Cursor.Position))) return;
+                string name = view[i].Name;
+                Size ts = TextRenderer.MeasureText(name, List.Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                int pad = Ui.S(3);
+                // 잘리지 않았으면 띄우지 않음 (오른쪽이 목록 밖으로 나가 가려진 것도 잘린 것으로 봄)
+                bool cut = ts.Width + pad * 2 > r.Width || r.Right > client.Right;
+                if (!cut) return;
+                if (labelTip == null || labelTip.IsDisposed)
+                {
+                    labelTip = new LabelTip();
+                    labelTip.StillValid = delegate
+                    {
+                        return !IsDisposed && labelIndex >= 0 && List.Visible && (LabelTipTest
+                            || (Form.ActiveForm != null && List.ClientRectangle.Contains(List.PointToClient(Cursor.Position))));
+                    };
+                }
+                Point at = List.PointToScreen(new Point(r.Left, r.Top));
+                labelTip.ShowText(name, List.Font, new Rectangle(at.X, at.Y, ts.Width + pad * 2 + 2, r.Height));
+            }
+            catch { }
+        }
+
+        void HideLabelTip()
+        {
+            labelTimer.Stop();
+            labelIndex = -1;
+            if (labelTip != null && !labelTip.IsDisposed && labelTip.Visible) labelTip.Hide();
+        }
+
         void Rebuild()
         {
+            HideLabelTip();
             List<FileItem> v;
             if (filter.Length > 0)
             {
@@ -2512,9 +2574,90 @@ namespace QuadPane
                 lock (thumbLock) { thumbGen++; thumbQueue.Clear(); }
                 thumbs.Dispose();
                 refreshTimer.Dispose(); previewTimer.Dispose(); filterTimer.Dispose(); refocusTimer.Dispose();
+                labelTimer.Dispose();
+                if (labelTip != null) labelTip.Dispose();
                 loadGen++;
             }
             base.Dispose(disposing);
+        }
+    }
+
+    // 긴 이름 팝업 창: 활성화되지 않고, 마우스는 아래 목록으로 그대로 통과 (두 번 클릭·끌기 그대로)
+    class LabelTip : Form
+    {
+        string text = "";
+        Font font;
+        readonly System.Windows.Forms.Timer check = new System.Windows.Forms.Timer();
+        public Func<bool> StillValid;   // 아니면 스스로 숨음 (다른 앱으로 바꿨을 때 등)
+
+        public LabelTip()
+        {
+            check.Interval = 250;
+            check.Tick += delegate
+            {
+                bool ok = false;
+                try { ok = StillValid != null && StillValid(); } catch { }
+                if (!ok) Hide();
+            };
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            TopMost = true;
+            BackColor = Color.White;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x08000000 | 0x80;   // 활성화 안 함 · 작업 표시줄 없음
+                return cp;
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x84) { m.Result = (IntPtr)(-1); return; }   // WM_NCHITTEST → HTTRANSPARENT: 마우스는 아래 목록으로
+            if (m.Msg == 0x21) { m.Result = (IntPtr)3; return; }      // WM_MOUSEACTIVATE → MA_NOACTIVATE
+            base.WndProc(ref m);
+        }
+
+        public void ShowText(string t, Font f, Rectangle screen)
+        {
+            text = t ?? ""; font = f;
+            Rectangle wa = Screen.FromPoint(screen.Location).WorkingArea;
+            if (screen.Right > wa.Right) screen.X = Math.Max(wa.Left, wa.Right - screen.Width);
+            if (screen.Width > wa.Width) screen.Width = wa.Width;
+            Bounds = screen;
+            Invalidate();
+            if (!Visible) Show();
+            check.Start();
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (!Visible) check.Stop();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) check.Dispose();
+            base.Dispose(disposing);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Color.White);
+            using (Pen p = new Pen(Color.FromArgb(118, 118, 118))) g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+            if (font != null)
+                TextRenderer.DrawText(g, text, font, new Rectangle(Ui.S(3), 0, Width - Ui.S(4), Height), Color.Black,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
         }
     }
 }

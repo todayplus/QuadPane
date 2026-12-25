@@ -18,6 +18,8 @@ namespace QuadPane
         int hover = -1; bool hoverClose, hoverPlus, pressClose;
         int scroll;
         int dragIndex = -1; Point downAt; bool dragging;
+        // 탭을 두 번 클릭하면 닫기: 두 번 다 같은 탭(× 단추 말고)을 눌렀을 때만
+        Tab firstClickTab; bool secondOnSame;
         bool dragOut;                 // 탭을 탭 줄 밖(다른 창)으로 끄는 중
         Point dragPt;                 // 끄는 중 마지막 마우스 위치 (이 탭 줄 기준)
         readonly Timer dragTimer = new Timer();   // 끄는 중 가장자리에서 탭 줄 자동 넘김
@@ -573,7 +575,10 @@ namespace QuadPane
             }
             if (e.Button == MouseButtons.Left)
             {
-                if (h >= 0 && ShowsClose(TabRect(h)) && CloseRect(TabRect(h)).Contains(e.Location) && (h == Active || h == hover)) { pressClose = true; return; }
+                bool onClose = h >= 0 && ShowsClose(TabRect(h)) && CloseRect(TabRect(h)).Contains(e.Location) && (h == Active || h == hover);
+                if (e.Clicks < 2) { firstClickTab = h >= 0 && !onClose ? Tabs[h] : null; secondOnSame = false; }
+                else secondOnSame = h >= 0 && !onClose && firstClickTab != null && Tabs[h] == firstClickTab;
+                if (onClose) { pressClose = true; return; }
                 if (h >= 0)
                 {
                     if (TabClicked != null) TabClicked(h);
@@ -592,6 +597,7 @@ namespace QuadPane
                 if (dragOut) DragTo(e.Location, false);
                 EndDrag(true);
                 pressClose = false;
+                firstClickTab = null; secondOnSame = false;   // 끌었으면 두 번 클릭으로 보지 않음
                 return;
             }
             if (e.Button == MouseButtons.Left)
@@ -607,6 +613,13 @@ namespace QuadPane
         protected override void OnMouseDoubleClick(MouseEventArgs e)
         {
             base.OnMouseDoubleClick(e);
+            if (e.Button == MouseButtons.Left)
+            {
+                int h = HitTab(e.Location);
+                bool close = h >= 0 && secondOnSame && firstClickTab != null && Tabs[h] == firstClickTab;
+                firstClickTab = null; secondOnSame = false;
+                if (close) { if (TabClosing != null) TabClosing(h); return; }
+            }
             if (e.Button == MouseButtons.Left && HitTab(e.Location) < 0 && HitNav(e.Location) < 0 && !PlusRect().Contains(e.Location) && e.X > BadgeW && e.X < TabsRight && NewTabClicked != null) NewTabClicked();
         }
 
