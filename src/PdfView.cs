@@ -248,6 +248,7 @@ namespace QuadPane
 
         void Run()
         {
+            HangDump.NameThisThread("PDF 그리기");
             IPdfRenderer doc = null;
             try
             {

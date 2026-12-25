@@ -9,15 +9,15 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("4분할 탐색기 (QuadPane)")]
 [assembly: AssemblyCompany("jkwoo")]
 [assembly: AssemblyCopyright("© 2026 jkwoo")]
-[assembly: AssemblyVersion("1.5.4.0")]
-[assembly: AssemblyFileVersion("1.5.4.0")]
+[assembly: AssemblyVersion("1.5.6.0")]
+[assembly: AssemblyFileVersion("1.5.6.0")]
 
 namespace QuadPane
 {
     static class Program
     {
         public const string AppName = "4분할 탐색기";
-        public const string Version = "1.5.4";
+        public const string Version = "1.5.6";
         public static SynchronizationContext UiContext;
         public static string RestartExe;   // 업데이트 뒤 '지금 다시 시작'을 고르면 끝난 뒤 이 파일을 실행
 
@@ -32,6 +32,7 @@ namespace QuadPane
             AppDomain.CurrentDomain.UnhandledException += delegate (object s, UnhandledExceptionEventArgs e) { Log(e.ExceptionObject as Exception); };
             SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
             UiContext = SynchronizationContext.Current;
+            AccGuard.Install();   // 창을 만들기 전에 (다른 프로그램의 접근성 요청을 화면 스레드에서 처리하지 않게)
             Ui.Init();
             HtmlView.SetFeatures();
             AppSettings.Load();
@@ -141,6 +142,7 @@ namespace QuadPane
         public static void Start()
         {
             uiThread = Thread.CurrentThread;
+            HangDump.Prepare();
             Thread.VolatileWrite(ref beat, Environment.TickCount);
             try { Application.AddMessageFilter(new MsgSpy()); } catch { }
             timer = new System.Windows.Forms.Timer();
@@ -186,11 +188,18 @@ namespace QuadPane
                         + (icon != null ? "   아이콘 읽는 중: " + icon + " (" + unchecked(Environment.TickCount - Thread.VolatileRead(ref IconLoader.CurrentSince)) / 1000 + "초째)\r\n" : ""));
                     // 창 종류·창 프로시저가 든 DLL (모듈 이름을 읽다 막힐 수 있어 따로 스레드에서, 3초까지만 기다림)
                     string more = null;
-                    Thread t = new Thread(delegate () { more = WindowInfo(h, msg, l); });
+                    Thread t = new Thread(delegate () { more = WindowInfo(h, msg, l) + "\r\n   " + AccGuard.Report().TrimEnd(); });
                     t.IsBackground = true;
                     t.Start();
                     if (!t.Join(3000)) more = "(창 정보를 읽다 막힘)";
                     Write("   " + more);
+                    // 모든 스레드가 지금 어느 DLL에 있는지 (화면 스레드를 부른 쪽과 화면 스레드가 막힌 곳)
+                    string dump = null;
+                    Thread d = new Thread(delegate () { dump = HangDump.Dump(); });
+                    d.IsBackground = true;
+                    d.Start();
+                    if (!d.Join(15000)) dump = "(DLL 흔적을 읽다 막힘)";
+                    Write("스레드별 DLL 흔적 (위가 지금, 아래로 갈수록 부른 쪽):\r\n" + dump);
                 }
                 else if (hung && gap < 2000)
                 {

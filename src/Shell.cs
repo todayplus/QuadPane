@@ -273,6 +273,7 @@ namespace QuadPane
             UiWatch.Doing("파일 열기: " + path);
             Thread t = new Thread(delegate ()
             {
+                HangDump.NameThisThread("파일 열기");
                 try
                 {
                     ProcessStartInfo psi = new ProcessStartInfo(path);
@@ -662,6 +663,7 @@ namespace QuadPane
 
         static void Run()
         {
+            HangDump.NameThisThread("아이콘 읽기");
             while (true)
             {
                 Job j = null;
