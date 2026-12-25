@@ -928,6 +928,7 @@ namespace QuadPane
 
         void ApplyLoad(string np, List<FileItem> items, string err, long free)
         {
+            UiWatch.Doing("목록 채우기: " + np + " (" + (items == null ? 0 : items.Count) + "개" + (Same(np, path) ? ", 바뀐 내용 다시 읽음" : "") + ")");
             loading = false;
             loadingPath = null;
             bool samePath = Same(np, path);
@@ -1058,8 +1059,31 @@ namespace QuadPane
             return f.Type;
         }
 
+        // 아이콘: 종류별 아이콘은 바로, 파일마다 따로 읽어야 하는 것은 화면 스레드 밖에서 (IconLoader)
+        int IconFor(FileItem f)
+        {
+            if (!Native.IsWindows && IconLoader.TestOverride == null) return -1;
+            int idx;
+            if (!Shell.IsPerFile(f.Path, f.IsDir, f.IsDrive)) return Shell.IconIndex(f.Path, f.IsDir, f.IsDrive);
+            if (Shell.TryCachedIcon(f.Path, f.IsDir, f.IsDrive, out idx)) return idx;
+            FileItem ff = f;
+            IconLoader.Request(f.Path, f.IsDir, f.IsDrive, delegate (int real) { IconArrived(ff, real); });
+            return Shell.GenericIcon(f.Path, f.IsDir, f.IsDrive);
+        }
+
+        void IconArrived(FileItem f, int real)
+        {
+            if (IsDisposed || real < 0 || real == f.Icon) return;
+            f.Icon = real;
+            int i;
+            if (!viewIndex.TryGetValue(f.Path, out i) || i >= view.Count || view[i] != f) return;
+            if (i < lvCache.Length) lvCache[i] = null;
+            try { if (List.IsHandleCreated && viewMode != 3) List.RedrawItems(i, i, true); } catch { }
+        }
+
         public void SortBy(int col)
         {
+            UiWatch.Doing("정렬 바꾸기: " + path + " (" + col + "번 칸)");
             if (path == PC) return;
             if (col == sortCol) sortAsc = !sortAsc;
             else { sortCol = col; sortAsc = col == 0 || col == 2; }
@@ -1116,7 +1140,7 @@ namespace QuadPane
                 if (viewMode == 3) img = ThumbImage(f);
                 else
                 {
-                    if (f.Icon == -2) f.Icon = Shell.IconIndex(f.Path, f.IsDir, f.IsDrive);
+                    if (f.Icon == -2) f.Icon = IconFor(f);
                     img = f.Icon;
                     if (List.UseMirror) img = IconMirror.Map(f.Icon, f.IsDir && !f.IsDrive ? FolderColors.Get(f.Path) : Color.Empty);
                 }

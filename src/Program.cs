@@ -9,15 +9,15 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("4분할 탐색기 (QuadPane)")]
 [assembly: AssemblyCompany("jkwoo")]
 [assembly: AssemblyCopyright("© 2026 jkwoo")]
-[assembly: AssemblyVersion("1.5.2.0")]
-[assembly: AssemblyFileVersion("1.5.2.0")]
+[assembly: AssemblyVersion("1.5.3.0")]
+[assembly: AssemblyFileVersion("1.5.3.0")]
 
 namespace QuadPane
 {
     static class Program
     {
         public const string AppName = "4분할 탐색기";
-        public const string Version = "1.5.2";
+        public const string Version = "1.5.3";
         public static SynchronizationContext UiContext;
         public static string RestartExe;   // 업데이트 뒤 '지금 다시 시작'을 고르면 끝난 뒤 이 파일을 실행
 
@@ -115,6 +115,7 @@ namespace QuadPane
     static class UiWatch
     {
         static int beat;
+        static Thread uiThread;
         static volatile string doing = "";
         static int doingAt;
         static System.Windows.Forms.Timer timer;
@@ -127,6 +128,7 @@ namespace QuadPane
 
         public static void Start()
         {
+            uiThread = Thread.CurrentThread;
             Thread.VolatileWrite(ref beat, Environment.TickCount);
             timer = new System.Windows.Forms.Timer();
             timer.Interval = 500;
@@ -140,7 +142,7 @@ namespace QuadPane
 
         static void Watch()
         {
-            bool hung = false;
+            bool hung = false, traced = false;
             int hungFrom = 0;
             string what = "";
             while (true)
@@ -156,6 +158,13 @@ namespace QuadPane
                     int ago = unchecked(now - Thread.VolatileRead(ref doingAt)) / 1000;
                     what = doing;
                     Write("화면 멈춤 (" + gap / 1000 + "초째) — 마지막으로 하던 일(" + ago + "초 전 시작): " + (what.Length > 0 ? what : "알 수 없음"));
+                    traced = false;
+                }
+                else if (hung && !traced && gap > 12000)
+                {
+                    // 12초가 넘도록 풀리지 않으면 화면 스레드가 지금 어느 코드에 멈춰 있는지 한 번 기록
+                    traced = true;
+                    Write("화면 스레드가 멈춰 있는 곳 (" + gap / 1000 + "초째):\r\n" + UiStack());
                 }
                 else if (hung && gap < 2000)
                 {
@@ -163,6 +172,22 @@ namespace QuadPane
                     Write("다시 움직임 — 약 " + unchecked(last - hungFrom) / 1000 + "초 멈춰 있었음 (" + (what.Length > 0 ? what : "알 수 없음") + ")");
                 }
             }
+        }
+
+        // 화면 스레드의 지금 호출 스택 (잠깐 멈춰 세우고 읽은 뒤 바로 다시 움직임)
+        static string UiStack()
+        {
+            Thread t = uiThread;
+            if (t == null) return "(화면 스레드를 모름)";
+            try
+            {
+#pragma warning disable 618
+                t.Suspend();
+                try { return new System.Diagnostics.StackTrace(t, false).ToString(); }
+                finally { t.Resume(); }
+#pragma warning restore 618
+            }
+            catch (Exception ex) { return "(스택을 읽지 못함: " + ex.Message + ")"; }
         }
 
         static void Write(string line)

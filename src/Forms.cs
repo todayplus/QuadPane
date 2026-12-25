@@ -396,7 +396,7 @@ namespace QuadPane
                 foreach (ListViewItem it in add)
                 {
                     FileItem f = (FileItem)it.Tag;
-                    it.ImageIndex = Shell.IconIndex(f.Path, f.IsDir, false);
+                    it.ImageIndex = Shell.IsPerFile(f.Path, f.IsDir, false) ? Shell.GenericIcon(f.Path, f.IsDir, false) : Shell.IconIndex(f.Path, f.IsDir, false);
                 }
                 list.BeginUpdate();
                 list.Items.AddRange(add);

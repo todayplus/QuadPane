@@ -66,15 +66,41 @@ namespace QuadPane
 
         public static bool NeedsPerFileIcon(string ext) { return perFileIcon.Contains(ext ?? ""); }
 
+        // 파일마다 따로 읽어야 하는 아이콘인가 (바로 가기·인터넷 바로 가기·프로그램·드라이브)
+        public static bool IsPerFile(string path, bool isDir, bool isDrive)
+        {
+            return isDrive || (!isDir && NeedsPerFileIcon(Path.GetExtension(path)));
+        }
+
+        // 이미 읽어 둔 아이콘
+        public static bool TryCachedIcon(string path, bool isDir, bool isDrive, out int idx)
+        {
+            string key = IsPerFile(path, isDir, isDrive) ? path : (isDir ? "\\dir" : (Path.GetExtension(path) ?? ""));
+            lock (iconCache) return iconCache.TryGetValue(key, out idx);
+        }
+
+        // 그 종류의 기본 아이콘 (파일을 읽지 않으므로 빠름) — 진짜 아이콘을 따로 읽는 동안 보여줌
+        public static int GenericIcon(string path, bool isDir, bool isDrive)
+        {
+            if (isDrive || isDir) return IconIndex("folder", true, false);
+            return IconIndex("file" + Path.GetExtension(path), false, false, true);
+        }
+
         // 시스템 이미지 목록의 아이콘 번호
         public static int IconIndex(string path, bool isDir, bool isDrive)
         {
+            return IconIndex(path, isDir, isDrive, false);
+        }
+
+        // typeOnly: 파일마다 다른 종류라도 종류 기본 아이콘만 (파일을 읽지 않음)
+        static int IconIndex(string path, bool isDir, bool isDrive, bool typeOnly)
+        {
             if (!Native.IsWindows) return -1;
             string ext = isDir ? (isDrive ? null : "\\dir") : Path.GetExtension(path);
-            bool perFile = isDrive || (!isDir && NeedsPerFileIcon(ext));
-            string key = perFile ? path : (ext ?? "");
+            bool perFile = !typeOnly && (isDrive || (!isDir && NeedsPerFileIcon(ext)));
+            string key = perFile ? path : (typeOnly ? "\\type" + ext : (ext ?? ""));
             int idx;
-            if (iconCache.TryGetValue(key, out idx)) return idx;
+            lock (iconCache) if (iconCache.TryGetValue(key, out idx)) return idx;
             try
             {
                 Native.SHFILEINFO fi = new Native.SHFILEINFO();
@@ -92,8 +118,11 @@ namespace QuadPane
                 idx = fi.iIcon;
             }
             catch { idx = -1; }
-            if (iconCache.Count > 5000) iconCache.Clear();
-            iconCache[key] = idx;
+            lock (iconCache)
+            {
+                if (iconCache.Count > 5000) iconCache.Clear();
+                iconCache[key] = idx;
+            }
             return idx;
         }
 
@@ -596,6 +625,57 @@ namespace QuadPane
                 n++;
             }
             return name;
+        }
+    }
+
+    // 파일마다 따로 읽어야 하는 아이콘(.lnk·.url·.exe·드라이브 등)을 화면 스레드 밖에서 읽음.
+    // 바로 가기 대상이 끊긴 네트워크 드라이브·서버에 있으면 아이콘 하나에 수십 초가 걸릴 수 있어서,
+    // 화면에는 종류 기본 아이콘을 먼저 보여주고 진짜 아이콘이 오면 바꿈 (윈도우 탐색기와 같은 방식)
+    static class IconLoader
+    {
+        class Job { public string Path; public bool IsDir, IsDrive; public Action<int> Done; }
+        static readonly object sync = new object();
+        static readonly List<Job> jobs = new List<Job>();
+        static readonly AutoResetEvent ev = new AutoResetEvent(false);
+        static Thread worker;
+        public static Func<string, int> TestOverride;   // 시험용 (평소 null)
+
+        public static void Request(string path, bool isDir, bool isDrive, Action<int> done)
+        {
+            lock (sync)
+            {
+                jobs.Add(new Job { Path = path, IsDir = isDir, IsDrive = isDrive, Done = done });
+                if (jobs.Count > 3000) jobs.RemoveRange(0, jobs.Count - 3000);
+                if (worker == null)
+                {
+                    worker = new Thread(Run);
+                    worker.IsBackground = true;
+                    worker.SetApartmentState(ApartmentState.STA);
+                    worker.Name = "QuadPane 아이콘";
+                    worker.Start();
+                }
+            }
+            ev.Set();
+        }
+
+        static void Run()
+        {
+            while (true)
+            {
+                Job j = null;
+                lock (sync)
+                {
+                    // 마지막에 부탁한 것(지금 화면에 보이는 것)부터
+                    if (jobs.Count > 0) { j = jobs[jobs.Count - 1]; jobs.RemoveAt(jobs.Count - 1); }
+                }
+                if (j == null) { ev.WaitOne(); continue; }
+                int idx = -1;
+                try { idx = TestOverride != null ? TestOverride(j.Path) : Shell.IconIndex(j.Path, j.IsDir, j.IsDrive); }
+                catch { }
+                Action<int> d = j.Done;
+                int r = idx;
+                Program.Post(delegate { d(r); });
+            }
         }
     }
 }
