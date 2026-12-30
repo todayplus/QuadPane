@@ -218,6 +218,7 @@ namespace QuadPane
                 Item("모두 선택", "Ctrl+A", delegate { WithView(delegate (FolderView v) { v.SelectAll(); }); }),
                 Item("선택 반전", null, delegate { WithView(delegate (FolderView v) { v.InvertSelection(); }); }),
                 new ToolStripSeparator(),
+                Item("이름 복사", null, delegate { WithView(delegate (FolderView v) { v.CopyName(); }); }),
                 Item("경로 복사", "Ctrl+Shift+C", delegate { WithView(delegate (FolderView v) { v.CopyPath(); }); }),
                 copyTo, moveTo,
                 new ToolStripSeparator(),
@@ -1167,6 +1168,7 @@ namespace QuadPane
             Control fc = FocusedControl(this);
             bool inText = fc is TextBoxBase || fc is ComboBox;
             bool inList = v != null && fc == v.List;
+            if (v != null) v.HideTip();   // 단축키로 처리되는 키는 목록의 KeyDown이 불리지 않으므로 여기서 긴 이름 팝업을 숨김
             switch (keyData)
             {
                 case Keys.Control | Keys.T: NewTab(pane); return true;

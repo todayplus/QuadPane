@@ -1027,7 +1027,7 @@ namespace QuadPane
                     labelTip = new LabelTip();
                     labelTip.StillValid = delegate
                     {
-                        return !IsDisposed && labelIndex >= 0 && List.Visible && (LabelTipTest
+                        return !IsDisposed && labelIndex >= 0 && renameItem == null && List.Visible && (LabelTipTest
                             || (Form.ActiveForm != null && List.ClientRectangle.Contains(List.PointToClient(Cursor.Position))));
                     };
                 }
@@ -1036,6 +1036,8 @@ namespace QuadPane
             }
             catch { }
         }
+
+        public void HideTip() { HideLabelTip(); }
 
         void HideLabelTip()
         {
@@ -1885,6 +1887,24 @@ namespace QuadPane
             FileOps.Delete(this, p, permanent, null);
         }
 
+        // 고른 항목의 이름만 (여러 개면 줄마다 하나), 고른 것이 없으면 지금 폴더 이름
+        public void CopyName()
+        {
+            List<string> names = new List<string>();
+            foreach (string p0 in SelectedPaths())
+            {
+                string n = System.IO.Path.GetFileName(p0.TrimEnd('\\', '/'));
+                names.Add(string.IsNullOrEmpty(n) ? p0 : n);
+            }
+            if (names.Count == 0 && path != null && path != PC)
+            {
+                string n = System.IO.Path.GetFileName(path.TrimEnd('\\', '/'));
+                names.Add(string.IsNullOrEmpty(n) ? path : n);
+            }
+            if (names.Count == 0) return;
+            try { Clipboard.SetText(string.Join("\r\n", names.ToArray())); } catch { }
+        }
+
         public void CopyPath()
         {
             string[] p = SelectedPaths();
@@ -1932,6 +1952,7 @@ namespace QuadPane
         // ---------- 이름 바꾸기 (F2) ----------
         public void BeginRename()
         {
+            HideLabelTip();   // 긴 이름 팝업이 떠 있으면 이름 칸을 덮어 글자를 고르거나 복사할 수 없음
             if (!CanWrite) return;
             FileItem it = Current();
             if (it == null) return;
@@ -1942,7 +1963,7 @@ namespace QuadPane
             try { r = List.GetItemRect(idx, ItemBoundsPortion.Label); } catch { return; }
             if (renameBox == null)
             {
-                renameBox = new TextBox();
+                renameBox = new RenameBox();
                 renameBox.BorderStyle = BorderStyle.FixedSingle;
                 renameBox.Font = List.Font;
                 renameBox.Visible = false;
@@ -2065,7 +2086,7 @@ namespace QuadPane
             else ShowBackgroundMenu(List.PointToScreen(new Point(Ui.S(20), Ui.S(30))));
         }
 
-        const int XNewTab = 1, XCopyPath = 2, XRename = 3, XCopyTo = 100, XMoveTo = 200, XApp = 300, XMail = 400, XColor = 500;
+        const int XNewTab = 1, XCopyPath = 2, XRename = 3, XCopyName = 4, XCopyTo = 100, XMoveTo = 200, XApp = 300, XMail = 400, XColor = 500;
 
         // 고른 것 가운데 색을 넣을 수 있는 폴더
         List<string> SelectedFolderPaths()
@@ -2184,6 +2205,7 @@ namespace QuadPane
             if (mails > 0) extras.Add(MailMenu(mails));
             List<string> dirs = SelectedFolderPaths();
             if (dirs.Count > 0) extras.Add(FolderColors.Extra(ColorMenuText(dirs.Count), dirs, XColor));
+            extras.Add(new ShellMenu.Extra("이름 복사", XCopyName));
             extras.Add(new ShellMenu.Extra("경로 복사", XCopyPath));
             if (sel.Count > 1 && path != PC) extras.Add(new ShellMenu.Extra("이름 일괄 바꾸기... (Ctrl+M)", XRename));
             bool shift = (ModifierKeys & Keys.Shift) != 0;
@@ -2196,6 +2218,7 @@ namespace QuadPane
         {
             if (r == XNewTab && sel.Count > 0) main.OpenNewTab(Pane, sel[0].Path, false);
             else if (r == XCopyPath) CopyPath();
+            else if (r == XCopyName) CopyName();
             else if (r == XRename) BatchRename();
             else if (r >= XMail && r <= XMail + 2) SaveMails(r != XMail + 2, r != XMail + 1);
             else if (r >= XColor && r <= XColor + 41) { if (FolderColors.RunExtra(r, XColor, SelectedFolderPaths(), FindForm())) main.FolderColorsChanged(); }
@@ -2233,6 +2256,7 @@ namespace QuadPane
             }
             List<string> dirs = SelectedFolderPaths();
             if (dirs.Count > 0) m.Items.Add(FolderColors.MenuItem(ColorMenuText(dirs.Count), dirs, FindForm(), main.FolderColorsChanged));
+            m.Items.Add("이름 복사", null, delegate { CopyName(); });
             m.Items.Add("경로 복사", null, delegate { CopyPath(); });
             m.Items.Add("속성", null, delegate { ShowProperties(); });
             ShowAndDispose(m, screen);
@@ -2299,6 +2323,7 @@ namespace QuadPane
                 m.Items.Add(new ToolStripSeparator());
                 AddOtherPaneItems(m.Items, false);
                 if (!Net.IsServerRoot(path)) m.Items.Add(FolderColors.MenuItem("이 폴더 색", new List<string> { path }, FindForm(), main.FolderColorsChanged));
+                m.Items.Add("이 폴더 이름 복사", null, delegate { CopyName(); });
                 m.Items.Add("경로 복사", null, delegate { CopyPath(); });
                 m.Items.Add("탐색기에서 열기", null, delegate { Shell.ShowInExplorer(path, false); });
                 m.Items.Add("명령 프롬프트 열기", null, delegate { Shell.RunIn("cmd.exe", path); });
@@ -2583,6 +2608,27 @@ namespace QuadPane
     }
 
     // 긴 이름 팝업 창: 활성화되지 않고, 마우스는 아래 목록으로 그대로 통과 (두 번 클릭·끌기 그대로)
+    // 이름 바꾸기 칸: 복사·잘라내기·붙여넣기·모두 선택·되돌리기 키를 칸이 먼저 처리
+    // (앱 단축키 Ctrl+C = 파일 복사 등으로 넘어가지 않게)
+    class RenameBox : TextBox
+    {
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            switch (keyData)
+            {
+                case Keys.Control | Keys.C:
+                case Keys.Control | Keys.Insert: Copy(); return true;
+                case Keys.Control | Keys.X:
+                case Keys.Shift | Keys.Delete: Cut(); return true;
+                case Keys.Control | Keys.V:
+                case Keys.Shift | Keys.Insert: Paste(); return true;
+                case Keys.Control | Keys.A: SelectAll(); return true;
+                case Keys.Control | Keys.Z: Undo(); return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+    }
+
     class LabelTip : Form
     {
         string text = "";
